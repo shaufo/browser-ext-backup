@@ -14,7 +14,7 @@
 
 ## 下载
 
-前往 [Releases](https://github.com/shaufo/browser-ext-backup/releases/latest) 下载 `浏览器扩展备份-v1.0.0.zip`（内含 exe + 使用说明），解压后双击 `浏览器扩展备份.exe` 即可。
+前往 [Releases](https://github.com/shaufo/browser-ext-backup/releases/latest) 下载 `browser-ext-backup-v1.0.0.zip`（内含 `浏览器扩展备份.exe` + 使用说明），解压后双击 `浏览器扩展备份.exe` 即可。
 
 也可以克隆源码后运行 `build.ps1` 自行编译（需要 Windows 自带的 .NET Framework 4.x `csc.exe`，无需安装 SDK）。
 
