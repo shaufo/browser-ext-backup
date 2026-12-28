@@ -827,12 +827,12 @@ namespace BrowserExtBackup
             cl4.Font = new Font("Microsoft YaHei UI", 8.5F);
             c1.Controls.Add(cl4);
 
-            // 卡片 B：上传
+            // 卡片 B：一键备份并上传
             Panel c2 = MakeCard(new Point(6, 174), new Size(744, 116));
             tabCloud.Controls.Add(c2);
 
             Label cl5 = new Label();
-            cl5.Text = "② 上传备份到 Google Drive";
+            cl5.Text = "② 一键备份到 Google Drive";
             cl5.AutoSize = true;
             cl5.Location = new Point(18, 12);
             cl5.Font = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold);
@@ -840,7 +840,7 @@ namespace BrowserExtBackup
             c2.Controls.Add(cl5);
 
             Label cl6 = new Label();
-            cl6.Text = "备份上传到 Google Drive 的「浏览器扩展备份」文件夹。建议先在本地备份页生成备份，再到这里上传。";
+            cl6.Text = "无需手动选文件：按本地页当前选择的浏览器、配置和选项自动备份，并直接上传到 Google Drive。";
             cl6.AutoSize = false;
             cl6.Location = new Point(18, 42);
             cl6.Size = new Size(708, 18);
@@ -849,22 +849,22 @@ namespace BrowserExtBackup
             c2.Controls.Add(cl6);
 
             btnCloudUpload = new Button();
-            btnCloudUpload.Text = "选择备份并上传…";
+            btnCloudUpload.Text = "一键备份到 Google Drive";
             btnCloudUpload.Location = new Point(18, 72);
-            btnCloudUpload.Size = new Size(170, 32);
-            StyleButton(btnCloudUpload, ColPrimary, Color.White, 9F);
-            btnCloudUpload.Click += delegate { OnCloudUploadClick(); };
+            btnCloudUpload.Size = new Size(210, 32);
+            StyleButton(btnCloudUpload, ColPrimary, Color.White, 9.5F);
+            btnCloudUpload.Click += delegate { OnCloudAutoBackupClick(); };
             c2.Controls.Add(btnCloudUpload);
 
             Label cl7 = new Label();
             cl7.Text = "云端保留最近";
             cl7.AutoSize = true;
-            cl7.Location = new Point(204, 81);
+            cl7.Location = new Point(244, 81);
             cl7.ForeColor = Color.FromArgb(55, 65, 81);
             c2.Controls.Add(cl7);
 
             numKeep = new NumericUpDown();
-            numKeep.Location = new Point(296, 76);
+            numKeep.Location = new Point(336, 76);
             numKeep.Size = new Size(56, 26);
             numKeep.Minimum = 0;
             numKeep.Maximum = 50;
@@ -875,7 +875,7 @@ namespace BrowserExtBackup
             Label cl8 = new Label();
             cl8.Text = "份（0 = 不清理）";
             cl8.AutoSize = true;
-            cl8.Location = new Point(360, 81);
+            cl8.Location = new Point(400, 81);
             cl8.ForeColor = ColMuted;
             cl8.Font = new Font("Microsoft YaHei UI", 8.5F);
             c2.Controls.Add(cl8);
@@ -1534,7 +1534,7 @@ namespace BrowserExtBackup
             SetWorking(false, "Google 账号已登录");
             UpdateCloudAccountLabel();
             Log("Google 账号授权成功，授权令牌已加密保存在本机。");
-            MessageBox.Show(this, "Google 账号登录成功！\n\n接下来：\n• 在「② 上传备份到 Google Drive」点「选择备份并上传…」上传本地备份 zip；\n• 换电脑后点「登录 Google 账号」用同一个 Google 账号登录，点「刷新列表」选择云端备份恢复。", "登录成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, "Google 账号登录成功！\n\n接下来：\n• 在「② 一键备份到 Google Drive」点「一键备份到 Google Drive」，程序会自动备份本机扩展并上传到 Google Drive；\n• 换电脑后点「登录 Google 账号」用同一个 Google 账号登录，点「刷新列表」选择云端备份恢复。", "登录成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
             RefreshCloudList(false);
         }
 
@@ -1557,45 +1557,77 @@ namespace BrowserExtBackup
             Log("已退出 Google 账号（本机授权令牌已清除）。");
         }
 
-        private void OnCloudUploadClick()
+        private void OnCloudAutoBackupClick()
         {
             if (working) return;
             if (cloudConfig == null) cloudConfig = DriveCloud.LoadConfig();
             if (!DriveCloud.IsAuthorized(cloudConfig))
             {
-                MessageBox.Show(this, "请先点击「登录 Google 账号」，在浏览器里完成 Google 账号登录和授权后，再上传备份。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "请先点击「登录 Google 账号」，在浏览器里完成 Google 账号登录和授权后，再一键备份到 Google Drive。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            using (OpenFileDialog ofd = new OpenFileDialog())
+            BrowserInfo b = cboBrowser.SelectedItem as BrowserInfo;
+            if (b == null)
             {
-                ofd.Title = "选择要上传到 Google Drive 的备份文件";
-                ofd.Filter = "备份文件 (*.zip)|*.zip";
-                ofd.CheckFileExists = true;
-                ofd.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                if (!string.IsNullOrEmpty(txtZip.Text) && File.Exists(txtZip.Text))
-                {
-                    ofd.InitialDirectory = Path.GetDirectoryName(txtZip.Text);
-                    ofd.FileName = Path.GetFileName(txtZip.Text);
-                }
-                if (ofd.ShowDialog(this) != DialogResult.OK) return;
-                StartCloudUpload(ofd.FileName);
+                MessageBox.Show(this, "未检测到可备份的浏览器。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
             }
+            List<string> sel = new List<string>();
+            foreach (int i in clbProfiles.CheckedIndices)
+                if (i < currentProfiles.Count) sel.Add(currentProfiles[i].Name);
+            if (sel.Count == 0)
+            {
+                MessageBox.Show(this, "请先在「备份与恢复（本地）」页至少勾选一个配置文件。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            string browserPrefix = b.Key == "chrome" ? "Chrome" : (b.Key == "edge" ? "Edge" : "浏览器");
+            string dir = Path.Combine(Path.GetTempPath(), "BrowserExtBackup_cloud");
+            try { Directory.CreateDirectory(dir); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "无法创建临时备份目录：" + ex.Message, "提示", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            BackupOptions opt = new BackupOptions();
+            opt.UserDataDir = b.UserDataDir;
+            opt.ProfileNames = sel;
+            opt.OutputZip = Path.Combine(dir, browserPrefix + "扩展备份_" + stamp + ".zip");
+            opt.IncludeExtensionFiles = chkExtFiles.Checked;
+            opt.IncludeRegistration = true;
+            if (Core.IsProcessRunning(b.ProcessName))
+                Log("提示：" + b.DisplayName + " 正在运行，极少数占用文件可能被跳过（继续一键备份）。");
+            StartCloudAutoBackup(opt);
         }
 
-        private void StartCloudUpload(string path)
+        private void StartCloudAutoBackup(BackupOptions opt)
         {
             cloudConfig.KeepCount = (int)numKeep.Value;
             try { DriveCloud.SaveConfig(cloudConfig); } catch { }
             CloudConfig cfg = cloudConfig;
-            SetWorking(true, "正在上传到 Google Drive…");
-            Log("开始上传到 Google Drive：" + path);
+            int keep = cfg.KeepCount;
+            string profileText = string.Join("、", opt.ProfileNames.ToArray());
+            SetWorking(true, "正在备份本机扩展与设置…");
+            Log("开始一键备份到 Google Drive：" + profileText + " → " + opt.OutputZip);
+            opt.Progress = delegate(string msg, int pct)
+            {
+                int mapped = pct >= 0 ? (pct * 45 / 100) : -1;
+                CloudProgress("正在备份本机：" + msg, mapped);
+            };
             Thread t = new Thread(delegate()
             {
+                BackupResult res = null;
                 try
                 {
-                    CloudFileInfo f = DriveCloud.UploadBackup(cfg, path, delegate(string msg, int pct) { CloudProgress(msg, pct); });
+                    res = Core.Backup(opt);
+                    CloudProgress("本机备份完成，正在上传到 Google Drive…", 46);
+                    CloudFileInfo f = DriveCloud.UploadBackup(cfg, res.ZipPath, delegate(string msg, int pct)
+                    {
+                        int mapped = pct >= 0 ? (45 + pct * 55 / 100) : -1;
+                        CloudProgress(msg, mapped);
+                    });
                     int pruned = 0;
-                    int keep = cfg.KeepCount;
                     if (keep > 0)
                     {
                         try
@@ -1605,28 +1637,46 @@ namespace BrowserExtBackup
                         }
                         catch { }
                     }
-                    try { this.BeginInvoke(new Action(delegate() { OnCloudUploadDone(f, pruned); })); } catch { }
+                    try { if (File.Exists(res.ZipPath)) File.Delete(res.ZipPath); } catch { }
+                    try { this.BeginInvoke(new Action(delegate() { OnCloudAutoBackupDone(res, f, pruned); })); } catch { }
                 }
                 catch (Exception ex)
                 {
-                    try { this.BeginInvoke(new Action(delegate() { OnCloudError("上传到 Google Drive 失败", ex); })); } catch { }
+                    try { this.BeginInvoke(new Action(delegate() { OnCloudAutoBackupError(res, ex); })); } catch { }
                 }
             });
             t.IsBackground = true;
             t.Start();
         }
 
-        private void OnCloudUploadDone(CloudFileInfo f, int pruned)
+        private void OnCloudAutoBackupDone(BackupResult res, CloudFileInfo f, int pruned)
         {
             cloudConfig = DriveCloud.LoadConfig();
-            SetWorking(false, "云端上传完成");
+            SetWorking(false, "已一键备份到 Google Drive");
             progressBar.Value = 100;
             string extra = pruned > 0 ? "\n已按「保留最近 " + cloudConfig.KeepCount + " 份」清理旧备份 " + pruned + " 份。" : "";
-            Log(string.Format("已上传到 Google Drive：{0}（{1}）{2}", f.Name, Core.FormatSize(f.SizeBytes), pruned > 0 ? "，清理旧备份 " + pruned + " 份" : ""));
+            Log(string.Format("一键备份到 Google Drive 完成：本机 {0} 个扩展 / {1} 个文件，云端 {2}（{3}）{4}", res.ExtensionCount, res.FileCount, f.Name, Core.FormatSize(f.SizeBytes), pruned > 0 ? "，清理旧备份 " + pruned + " 份" : ""));
             MessageBox.Show(this,
-                string.Format("已上传到 Google Drive！\n\n文件：{0}\n大小：{1}\n上传时间：{2}{3}\n\n换电脑时在新电脑登录同一 Google 账号，点「刷新列表」即可看到并恢复。", f.Name, Core.FormatSize(f.SizeBytes), FormatCloudTime(f.ModifiedTime), extra),
-                "上传完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                string.Format("已一键备份到 Google Drive！\n\n本机备份：{0} 个扩展，{1} 个文件，压缩包 {2}\n云端文件：{3}\n上传时间：{4}{5}\n\n换电脑时在新电脑点「登录 Google 账号」登录同一账号，再点「刷新列表」即可恢复。", res.ExtensionCount, res.FileCount, Core.FormatSize(res.ZipSize), f.Name, FormatCloudTime(f.ModifiedTime), extra),
+                "一键备份完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
             RefreshCloudList(false);
+        }
+
+        private void OnCloudAutoBackupError(BackupResult res, Exception ex)
+        {
+            SetWorking(false, "一键备份到 Google Drive 失败");
+            Log("一键备份到 Google Drive 失败：" + ex.Message);
+            if (res != null && !string.IsNullOrEmpty(res.ZipPath) && File.Exists(res.ZipPath))
+            {
+                Log("本机临时备份保留在：" + res.ZipPath);
+                MessageBox.Show(this,
+                    "本机备份已生成，但上传到 Google Drive 失败：\n\n" + ex.Message + "\n\n本机临时备份保存在：\n" + res.ZipPath + "\n\n请检查网络或重新登录 Google 账号后再试。",
+                    "一键备份失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            else
+            {
+                MessageBox.Show(this, "一键备份到 Google Drive 失败：\n\n" + ex.Message, "一键备份失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
 
         private void RefreshCloudList(bool showMessage)
@@ -1661,7 +1711,7 @@ namespace BrowserExtBackup
             SetWorking(false, files.Count == 0 ? "云端还没有备份" : "已读取云端备份：" + files.Count + " 份");
             PopulateCloudList(files);
             if (showMessage && files.Count == 0)
-                MessageBox.Show(this, "这个 Google 账号的云端应用文件夹里还没有备份。\n\n请先在「② 上传备份到 Google Drive」上传一份本地备份。", "云端备份", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, "这个 Google 账号的云端文件夹里还没有备份。\n\n请点击「② 一键备份到 Google Drive」直接生成并上传一份备份。", "云端备份", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         private void PopulateCloudList(List<CloudFileInfo> files)

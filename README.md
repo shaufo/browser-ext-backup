@@ -10,12 +10,12 @@
 - 📦 备份就是普通 `.zip`：可放 U 盘 / 网盘 / 拷到新电脑
 - 🌐 支持 **Google Chrome** 与 **Microsoft Edge**（Chromium 内核），自动识别用户数据目录
 - 🧩 支持多配置文件；完整迁移 / 仅恢复扩展数据两种模式；恢复前自动保险备份（pre-restore）
-- ☁️ **Google Drive 云备份**（v1.2.0）：程序内置 OAuth 桌面客户端，点「登录 Google 账号」即可在浏览器里一键登录授权（不用去 Google Cloud 建项目、不用填 Client ID/密钥）；备份上传到 Google Drive 的「浏览器扩展备份」文件夹，新电脑登录同一账号即可下载恢复，可设置云端保留最近 N 份
+- ☁️ **Google Drive 云备份**（v1.3.0）：程序内置 OAuth 桌面客户端，点「登录 Google 账号」即可在浏览器里一键登录授权（不用去 Google Cloud 建项目、不用填 Client ID/密钥）；云备份页点「一键备份到 Google Drive」会自动按本地页当前选择的浏览器/配置生成备份并直接上传（不用手动选 zip），新电脑登录同一账号即可下载恢复，可设置云端保留最近 N 份
 - 🖥️ 卡片式图形界面 + 命令行模式（`--list` / `--info` / `--backup` / `--restore` / `--drive-*`）
 
 ## 下载
 
-前往 [Releases](https://github.com/shaufo/browser-ext-backup/releases/latest) 下载 `browser-ext-backup-v1.2.0.zip`（内含 `浏览器扩展备份.exe` + 使用说明），解压后双击 `浏览器扩展备份.exe` 即可。
+前往 [Releases](https://github.com/shaufo/browser-ext-backup/releases/latest) 下载 `browser-ext-backup-v1.3.0.zip`（内含 `浏览器扩展备份.exe` + 使用说明），解压后双击 `浏览器扩展备份.exe` 即可。
 
 也可以克隆源码后运行 `build.ps1` 自行编译（需要 Windows 自带的 .NET Framework 4.x `csc.exe`，无需安装 SDK）。
 
@@ -47,26 +47,28 @@
 
 **不备份**：书签、历史记录、密码、Cookie、下载记录、普通网站的 Local Storage。
 
-### Google Drive 云备份（可选，v1.2.0 一键登录）
+### Google Drive 云备份（可选，v1.3.0 一键登录 + 一键云端备份）
 
 程序内置「Google Drive 云备份」标签页，**不需要自己去 Google Cloud 创建项目或填写 Client ID / Client Secret**：
 
 1. 点「登录 Google 账号」→ 默认浏览器自动打开 Google 授权页；
 2. 选择要用的 Google 账号 → 若提示“Google 尚未验证此应用”，点「高级 → 继续前往（不安全）」（个人自用应用未提交 Google 审核时的正常提示）→ 点「继续 / 允许」；
 3. 页面显示「授权完成」后回到程序，状态变为「已登录 Google 账号」；
-4. 在「选择备份并上传…」上传本地备份 zip，文件会保存到你 Google Drive 的「浏览器扩展备份」文件夹（在 Google 云端硬盘网页里可见）；
-5. 换电脑运行同一个 exe → 点「登录 Google 账号」登录同一账号 → 「刷新列表」→ 选中备份「从云端恢复…」。
+4. 在「② 一键备份到 Google Drive」点 **一键备份到 Google Drive**：程序会按「备份与恢复（本地）」页当前选择的浏览器、配置文件和扩展选项，自动完成本机打包并直接上传到 Google Drive（不用手动选择 zip 文件）；上传成功后临时 zip 自动清理；
+5. 文件保存在你 Google Drive 的「浏览器扩展备份」文件夹（在 Google 云端硬盘网页里可见）；
+6. 换电脑运行同一个 exe → 点「登录 Google 账号」登录同一账号 → 「刷新列表」→ 选中备份「从云端恢复…」。
 
 支持云端保留最近 N 份自动清理、退出登录、删除云端备份。程序只申请 `drive.file` 权限（只能读写本程序创建的云端文件，看不到你 Drive 里的其他文件）；登录授权令牌用 Windows 当前用户 DPAPI 加密保存在 `%LOCALAPPDATA%\BrowserExtBackup\cloud.json`。
 
 > 云备份需要网络能访问 Google。正式发布的 exe 内置了桌面 OAuth 客户端；如果从源码自行编译且没有 `oauth-client.local.json`，程序不含内置凭据，需要用命令行 `--drive-config` 配置自己的 OAuth 客户端后才能登录。
 
-## 实测验证（v1.2.0 / v1.1.0 / v1.0.0）
+## 实测验证（v1.3.0 / v1.2.0 / v1.1.0 / v1.0.0）
 
 - 备份：本机 Chrome `Default` 22 个扩展，约 11 秒，zip 116.9 MB（含扩展本体约 260 MB + 扩展数据）
 - 完整迁移恢复：恢复到临时全新用户目录后启动 Chrome 159，`chrome://extensions-internals` 确认 29 个扩展全部加载（21 个商店扩展 + 4 个解压扩展 + 4 个内置），Tampermonkey 等扩展的 LevelDB 设置文件均在
 - 仅恢复扩展数据模式：不改动 `Preferences`、`Secure Preferences`
 - 覆盖已有目录恢复前自动生成 `pre-restore` 保险备份，且可再次恢复
+- v1.3.0 云备份（真实 Google 账号 + GUI 端到端验证）：点击「一键备份到 Google Drive」，自动完成本机 Chrome `Default` 备份（22 个扩展 / 3075 个文件 / 116.7 MB）并上传到 Google Drive「浏览器扩展备份」文件夹，无需选择文件；临时 zip 上传成功后自动清理，云端列表自动刷新。同时修复了大文件上传超过 60 秒被 .NET 请求超时中止的问题（上传超时改为 15 分钟）
 - v1.2.0 云备份（真实 Google 账号端到端验证）：内置 OAuth 客户端一键登录（浏览器授权 + 本机回环 + PKCE）、DPAPI 加密保存授权令牌、上传到 Google Drive「浏览器扩展备份」文件夹、云端列表、下载恢复（SHA-256 与源文件一致）、保留最近 N 份自动清理、access token 过期后 refresh token 自动续期，均已验证通过；界面无 Client ID/密钥输入框，仅保留「登录 Google 账号」一键按钮
 
 > 提示：Chrome 对 `Secure Preferences` 带机器 MAC 校验，同机实测完全正常；跨电脑时若个别扩展被停用，到扩展管理页手动开启即可。备份 zip 内的 `扩展清单.html` 列出了全部扩展的商店链接，可用于兜底手动安装。

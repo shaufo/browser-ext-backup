@@ -655,8 +655,8 @@ namespace BrowserExtBackup
             put.ContentType = "application/zip";
             put.ContentLength = len;
             put.AllowWriteStreamBuffering = false;
-            put.Timeout = 60000;
-            put.ReadWriteTimeout = 600000;
+            put.Timeout = 900000;
+            put.ReadWriteTimeout = 900000;
             put.UserAgent = "BrowserExtBackup/" + Core.AppVersion;
             string respText = "";
             try
