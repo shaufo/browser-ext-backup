@@ -497,7 +497,11 @@ namespace BrowserExtBackup
         private NumericUpDown numKeep;
         private ListView lvCloud;
         private Button btnCloudLogin;
+        private Button btnCloudCancelLogin;
         private Button btnCloudLogout;
+        private volatile bool cloudLoginWaiting;
+        private volatile bool cloudLoginCancelRequested;
+        private volatile bool formClosing;
         private Button btnCloudUpload;
         private Button btnCloudRefresh;
         private Button btnCloudRestore;
@@ -819,6 +823,16 @@ namespace BrowserExtBackup
             btnCloudLogout.Click += delegate { OnCloudLogoutClick(); };
             c1.Controls.Add(btnCloudLogout);
 
+            btnCloudCancelLogin = new Button();
+            btnCloudCancelLogin.Text = "取消登录";
+            btnCloudCancelLogin.Location = new Point(620, 112);
+            btnCloudCancelLogin.Size = new Size(106, 34);
+            btnCloudCancelLogin.Visible = false;
+            btnCloudCancelLogin.Enabled = false;
+            StyleButton(btnCloudCancelLogin, Color.FromArgb(243, 244, 246), ColText, 9F);
+            btnCloudCancelLogin.Click += delegate { OnCloudCancelLoginClick(); };
+            c1.Controls.Add(btnCloudCancelLogin);
+
             Label cl4 = new Label();
             cl4.Text = "仅申请 drive.file 权限，只能访问本程序创建的备份文件";
             cl4.AutoSize = true;
@@ -974,6 +988,13 @@ namespace BrowserExtBackup
             {
                 if (working)
                 {
+                    if (cloudLoginWaiting)
+                    {
+                        // 等待 Google 授权时允许直接关闭：取消后台等待，立即退出程序
+                        cloudLoginCancelRequested = true;
+                        formClosing = true;
+                        return;
+                    }
                     e.Cancel = true;
                     MessageBox.Show(this, "任务正在进行中，请等待完成后再关闭。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
@@ -1082,6 +1103,7 @@ namespace BrowserExtBackup
         private void SetWorking(bool busy, string status)
         {
             working = busy;
+            if (!busy) cloudLoginWaiting = false;
             btnBackup.Enabled = !busy && browsers.Count > 0;
             btnRestore.Enabled = !busy && browsers.Count > 0;
             btnBrowse.Enabled = !busy;
@@ -1093,9 +1115,15 @@ namespace BrowserExtBackup
             cboSourceProfile.Enabled = !busy && cboSourceProfile.Items.Count > 0;
             rbFull.Enabled = !busy && currentHasReg;
             rbData.Enabled = !busy;
-            if (tabs != null) tabs.Enabled = !busy;
+            // 等待 Google 授权时保持标签页容器可用，确保「取消登录」按钮可以点击；其余控件仍逐个禁用
+            if (tabs != null) tabs.Enabled = !busy || cloudLoginWaiting;
             if (btnCloudLogin != null) btnCloudLogin.Enabled = !busy;
             if (btnCloudLogout != null) btnCloudLogout.Enabled = !busy;
+            if (btnCloudCancelLogin != null)
+            {
+                btnCloudCancelLogin.Visible = busy && cloudLoginWaiting;
+                btnCloudCancelLogin.Enabled = busy && cloudLoginWaiting;
+            }
             if (btnCloudUpload != null) btnCloudUpload.Enabled = !busy;
             if (btnCloudRefresh != null) btnCloudRefresh.Enabled = !busy;
             if (btnCloudRestore != null) btnCloudRestore.Enabled = !busy;
@@ -1503,6 +1531,8 @@ namespace BrowserExtBackup
                 return;
             }
             CloudConfig cfg = cloudConfig;
+            cloudLoginCancelRequested = false;
+            cloudLoginWaiting = true;
             SetWorking(true, "正在等待浏览器完成 Google 授权…");
             Log("打开浏览器登录 Google 账号（Google Drive，drive.file 权限）…");
             Thread t = new Thread(delegate()
@@ -1513,23 +1543,50 @@ namespace BrowserExtBackup
                     {
                         try
                         {
-                            if (!this.IsDisposed) this.BeginInvoke(new Action(delegate() { if (working && msg != null) lblStatus.Text = msg; }));
+                            if (!formClosing && !this.IsDisposed) this.BeginInvoke(new Action(delegate() { if (working && msg != null) lblStatus.Text = msg; }));
                         }
                         catch { }
-                    });
-                    try { this.BeginInvoke(new Action(delegate() { OnCloudLoginDone(); })); } catch { }
+                    }, false, delegate { return cloudLoginCancelRequested || formClosing; });
+                    try { if (!formClosing && !this.IsDisposed) this.BeginInvoke(new Action(delegate() { OnCloudLoginDone(); })); } catch { }
                 }
                 catch (Exception ex)
                 {
-                    try { this.BeginInvoke(new Action(delegate() { OnCloudError("Google 登录失败", ex); })); } catch { }
+                    if (formClosing) return;
+                    try
+                    {
+                        if (cloudLoginCancelRequested)
+                            this.BeginInvoke(new Action(delegate() { OnCloudLoginCancelled(); }));
+                        else
+                            this.BeginInvoke(new Action(delegate() { OnCloudError("Google 登录失败", ex); }));
+                    }
+                    catch { }
                 }
             });
             t.IsBackground = true;
             t.Start();
         }
 
+        private void OnCloudCancelLoginClick()
+        {
+            if (!cloudLoginWaiting) return;
+            cloudLoginCancelRequested = true;
+            if (btnCloudCancelLogin != null) btnCloudCancelLogin.Enabled = false;
+            lblStatus.Text = "正在取消 Google 登录…";
+            Log("正在取消等待 Google 授权…");
+        }
+
+        private void OnCloudLoginCancelled()
+        {
+            cloudLoginWaiting = false;
+            cloudLoginCancelRequested = false;
+            SetWorking(false, "已取消 Google 登录");
+            Log("已取消 Google 登录，可重新点击「登录 Google 账号」。");
+        }
+
         private void OnCloudLoginDone()
         {
+            cloudLoginWaiting = false;
+            cloudLoginCancelRequested = false;
             cloudConfig = DriveCloud.LoadConfig();
             SetWorking(false, "Google 账号已登录");
             UpdateCloudAccountLabel();

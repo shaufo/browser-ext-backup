@@ -259,7 +259,7 @@ namespace BrowserExtBackup
         }
 
         /// <summary>打开系统浏览器让用户登录 Google 并授权 drive.file，本机回环接收授权码后换取 refresh token。</summary>
-        public static void Login(CloudConfig cfg, Action<string> log, bool logAuthUrl = false)
+        public static void Login(CloudConfig cfg, Action<string> log, bool logAuthUrl = false, Func<bool> cancel = null)
         {
             string clientId = GetEffectiveClientId(cfg);
             string clientSecret = GetEffectiveClientSecret(cfg);
@@ -297,6 +297,7 @@ namespace BrowserExtBackup
 
             string code = null;
             string error = null;
+            bool cancelled = false;
             try
             {
                 if (log != null) log("已在浏览器打开 Google 授权页面，请登录并允许访问…");
@@ -307,6 +308,7 @@ namespace BrowserExtBackup
                 DateTime deadline = DateTime.UtcNow.AddMinutes(4);
                 while (DateTime.UtcNow < deadline)
                 {
+                    if (cancel != null && cancel()) { cancelled = true; break; }
                     if (!listener.Pending()) { Thread.Sleep(120); continue; }
                     using (TcpClient client = listener.AcceptTcpClient())
                     {
@@ -353,11 +355,14 @@ namespace BrowserExtBackup
                 try { listener.Stop(); } catch { }
             }
 
+            if (cancelled)
+                throw new CloudException("已取消 Google 登录。");
             if (string.IsNullOrEmpty(code))
             {
                 if (!string.IsNullOrEmpty(error)) throw new CloudException("Google 授权失败：" + error);
                 throw new CloudException("等待 Google 授权超时（4 分钟），请重试。");
             }
+            if (cancel != null && cancel()) throw new CloudException("已取消 Google 登录。");
 
             Dictionary<string, string> fields = new Dictionary<string, string>();
             fields["code"] = code;
