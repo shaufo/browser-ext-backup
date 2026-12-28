@@ -67,6 +67,12 @@ namespace BrowserExtBackup
                     case "--info": return CmdInfo(args);
                     case "--backup": return CmdBackup(args);
                     case "--restore": return CmdRestore(args);
+                    case "--drive-config": return CmdDriveConfig(args);
+                    case "--drive-login": return CmdDriveLogin();
+                    case "--drive-status": return CmdDriveStatus();
+                    case "--drive-list": return CmdDriveList();
+                    case "--drive-upload": return CmdDriveUpload(args);
+                    case "--drive-download": return CmdDriveDownload(args);
                     default:
                         Console.Error.WriteLine("未知命令：" + args[0] + "（用 --help 查看用法）");
                         return 1;
@@ -91,6 +97,13 @@ namespace BrowserExtBackup
             Console.WriteLine("  浏览器扩展备份.exe --restore <备份.zip> [--browser chrome|edge] [--profile Default]");
             Console.WriteLine("        [--source-profile Default] [--mode full|data] [--user-data-dir <目录>]");
             Console.WriteLine("        [--kill] [--force-kill] [--no-process-check] [--quiet]");
+            Console.WriteLine("  --- Google Drive 云备份 ---");
+            Console.WriteLine("  浏览器扩展备份.exe --drive-config <ClientID> <ClientSecret>   保存 OAuth 客户端凭据");
+            Console.WriteLine("  浏览器扩展备份.exe --drive-login         打开浏览器登录 Google 并授权");
+            Console.WriteLine("  浏览器扩展备份.exe --drive-status        查看云备份授权状态");
+            Console.WriteLine("  浏览器扩展备份.exe --drive-list          列出 Google Drive 上的备份");
+            Console.WriteLine("  浏览器扩展备份.exe --drive-upload <备份.zip> [--keep N] [--quiet]");
+            Console.WriteLine("  浏览器扩展备份.exe --drive-download <文件名或ID> --output <保存路径> [--quiet]");
         }
 
         static BrowserInfo FindBrowser(List<BrowserInfo> list, string key)
@@ -298,6 +311,131 @@ namespace BrowserExtBackup
             foreach (string w in res.Warnings) Console.WriteLine("WARN {0}", w);
             return 0;
         }
+    // ------------------------- Google Drive 云备份（命令行） -------------------------
+
+        static int CmdDriveConfig(string[] args)
+        {
+            if (args.Length < 3) throw new Exception("用法：--drive-config <ClientID> <ClientSecret>");
+            CloudConfig cfg = DriveCloud.LoadConfig();
+            string cid = args[1].Trim(), csec = args[2].Trim();
+            if (cid.Length == 0 || csec.Length == 0) throw new Exception("ClientID / ClientSecret 不能为空");
+            if (cfg.ClientId != cid || cfg.ClientSecret != csec)
+            {
+                cfg.ClientId = cid;
+                cfg.ClientSecret = csec;
+                cfg.RefreshToken = "";
+                cfg.AccessToken = "";
+                cfg.ExpiresAtUnix = 0;
+            }
+            DriveCloud.SaveConfig(cfg);
+            Console.WriteLine("OK saved={0}", DriveCloud.ConfigFile);
+            return 0;
+        }
+
+        static int CmdDriveLogin()
+        {
+            CloudConfig cfg = DriveCloud.LoadConfig();
+            DriveCloud.Login(cfg, delegate(string msg) { Console.WriteLine(msg); });
+            Console.WriteLine("OK authorized");
+            return 0;
+        }
+
+        static int CmdDriveStatus()
+        {
+            CloudConfig cfg = DriveCloud.LoadConfig();
+            Console.WriteLine("CONFIG_FILE {0}", DriveCloud.ConfigFile);
+            Console.WriteLine("CLIENT_ID {0}", string.IsNullOrEmpty(cfg.ClientId) ? "(空)" : cfg.ClientId);
+            Console.WriteLine("CLIENT_SECRET_SET {0}", string.IsNullOrEmpty(cfg.ClientSecret) ? "no" : "yes");
+            Console.WriteLine("AUTHORIZED {0}", DriveCloud.IsAuthorized(cfg) ? "yes" : "no");
+            Console.WriteLine("KEEP_COUNT {0}", cfg.KeepCount);
+            return 0;
+        }
+
+        static int CmdDriveList()
+        {
+            CloudConfig cfg = DriveCloud.LoadConfig();
+            List<CloudFileInfo> files = DriveCloud.ListBackups(cfg, null);
+            foreach (CloudFileInfo f in files)
+            {
+                Console.WriteLine("{0} | {1} | {2} | {3}", f.Id, f.Name, Core.FormatSize(f.SizeBytes), f.ModifiedTime);
+            }
+            Console.WriteLine("COUNT {0}", files.Count);
+            return 0;
+        }
+
+        static int CmdDriveUpload(string[] args)
+        {
+            if (args.Length < 2) throw new Exception("--drive-upload 需要指定备份文件路径");
+            string zip = args[1];
+            int keep = -1;
+            bool quiet = false;
+            for (int i = 2; i < args.Length; i++)
+            {
+                string a = args[i];
+                if (a == "--keep") keep = int.Parse(args[++i]);
+                else if (a == "--quiet") quiet = true;
+                else throw new Exception("未知参数：" + a);
+            }
+            CloudConfig cfg = DriveCloud.LoadConfig();
+            if (keep >= 0) { cfg.KeepCount = keep; DriveCloud.SaveConfig(cfg); }
+            int lastPct = -1;
+            CloudFileInfo f = DriveCloud.UploadBackup(cfg, zip, delegate(string msg, int pct)
+            {
+                if (quiet) return;
+                if (pct >= 100 || pct - lastPct >= 10 || pct == 0) { lastPct = pct; Console.WriteLine("[{0,3}%] {1}", pct, msg); }
+            });
+            int pruned = 0;
+            int keepCount = keep >= 0 ? keep : cfg.KeepCount;
+            if (keepCount > 0)
+            {
+                try
+                {
+                    List<CloudFileInfo> list = DriveCloud.ListBackups(cfg, null);
+                    pruned = DriveCloud.PruneOldBackups(cfg, keepCount, list, null).Count;
+                }
+                catch (Exception ex) { Console.WriteLine("WARN 清理旧备份失败：" + ex.Message); }
+            }
+            Console.WriteLine("OK id={0}", f.Id);
+            Console.WriteLine("NAME {0}", f.Name);
+            Console.WriteLine("SIZE {0}", f.SizeBytes);
+            Console.WriteLine("MODIFIED {0}", f.ModifiedTime);
+            Console.WriteLine("PRUNED {0}", pruned);
+            return 0;
+        }
+
+        static int CmdDriveDownload(string[] args)
+        {
+            if (args.Length < 2) throw new Exception("--drive-download 需要指定云端文件名或 ID");
+            string key = args[1];
+            string output = null;
+            bool quiet = false;
+            for (int i = 2; i < args.Length; i++)
+            {
+                string a = args[i];
+                if (a == "--output") output = args[++i];
+                else if (a == "--quiet") quiet = true;
+                else throw new Exception("未知参数：" + a);
+            }
+            CloudConfig cfg = DriveCloud.LoadConfig();
+            List<CloudFileInfo> files = DriveCloud.ListBackups(cfg, null);
+            CloudFileInfo target = null;
+            foreach (CloudFileInfo f in files)
+            {
+                if (f.Id == key || f.Name == key) { target = f; break; }
+            }
+            if (target == null) throw new Exception("云端找不到备份：" + key);
+            if (output == null)
+                output = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), target.Name);
+            int lastPct = -1;
+            string path = DriveCloud.DownloadBackup(cfg, target, output, delegate(string msg, int pct)
+            {
+                if (quiet) return;
+                if (pct >= 100 || pct - lastPct >= 10 || pct == 0) { lastPct = pct; Console.WriteLine("[{0,3}%] {1}", pct, msg); }
+            });
+            Console.WriteLine("OK path={0}", path);
+            Console.WriteLine("SIZE {0}", new FileInfo(path).Length);
+            return 0;
+        }
     }
 
     // ======================================================================
@@ -333,6 +471,24 @@ namespace BrowserExtBackup
         private ProgressBar progressBar;
         private TextBox txtLog;
 
+        // Google Drive 云备份
+        private TabControl tabs;
+        private TabPage tabLocal;
+        private TabPage tabCloud;
+        private TextBox txtClientId;
+        private TextBox txtClientSecret;
+        private Label lblCloudAccount;
+        private NumericUpDown numKeep;
+        private ListView lvCloud;
+        private Button btnCloudLogin;
+        private Button btnCloudLogout;
+        private Button btnCloudUpload;
+        private Button btnCloudRefresh;
+        private Button btnCloudRestore;
+        private Button btnCloudDelete;
+        private List<CloudFileInfo> cloudFiles = new List<CloudFileInfo>();
+        private CloudConfig cloudConfig;
+
         private static readonly Color ColPrimary = Color.FromArgb(37, 99, 235);
         private static readonly Color ColPrimary2 = Color.FromArgb(79, 70, 229);
         private static readonly Color ColOrange = Color.FromArgb(234, 88, 12);
@@ -344,12 +500,13 @@ namespace BrowserExtBackup
         {
             BuildUi();
             LoadBrowsers();
+            LoadCloudConfig();
         }
 
         private void BuildUi()
         {
             this.Text = "浏览器扩展备份与迁移";
-            this.ClientSize = new Size(780, 728);
+            this.ClientSize = new Size(780, 762);
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
             this.MaximizeBox = false;
             this.StartPosition = FormStartPosition.CenterScreen;
@@ -400,9 +557,24 @@ namespace BrowserExtBackup
             lblSub.Font = new Font("Microsoft YaHei UI", 8.5F);
             header.Controls.Add(lblSub);
 
+            // ---------- 标签页：本地备份 / Google Drive 云备份 ----------
+            tabs = new TabControl();
+            tabs.Location = new Point(8, 78);
+            tabs.Size = new Size(764, 556);
+            tabs.Font = new Font("Microsoft YaHei UI", 9F);
+            this.Controls.Add(tabs);
+
+            tabLocal = new TabPage("备份与恢复（本地）");
+            tabLocal.BackColor = Color.FromArgb(244, 246, 251);
+            tabs.TabPages.Add(tabLocal);
+
+            tabCloud = new TabPage("Google Drive 云备份");
+            tabCloud.BackColor = Color.FromArgb(244, 246, 251);
+            tabs.TabPages.Add(tabCloud);
+
             // ---------- 卡片 1：备份 ----------
-            Panel p1 = MakeCard(new Point(18, 84), new Size(744, 252));
-            this.Controls.Add(p1);
+            Panel p1 = MakeCard(new Point(6, 8), new Size(744, 252));
+            tabLocal.Controls.Add(p1);
 
             Label l1 = new Label();
             l1.Text = "① 备份本机扩展与设置";
@@ -467,8 +639,8 @@ namespace BrowserExtBackup
             p1.Controls.Add(lblBackupHint);
 
             // ---------- 卡片 2：恢复 ----------
-            Panel p2 = MakeCard(new Point(18, 346), new Size(744, 252));
-            this.Controls.Add(p2);
+            Panel p2 = MakeCard(new Point(6, 268), new Size(744, 252));
+            tabLocal.Controls.Add(p2);
 
             Label l2 = new Label();
             l2.Text = "② 从备份文件恢复";
@@ -584,18 +756,212 @@ namespace BrowserExtBackup
             lblRestoreHint.Font = new Font("Microsoft YaHei UI", 8.5F);
             p2.Controls.Add(lblRestoreHint);
 
+            // ---------- 标签页 2：Google Drive 云备份 ----------
+            // 卡片 A：连接 Google 账号
+            Panel c1 = MakeCard(new Point(6, 8), new Size(744, 168));
+            tabCloud.Controls.Add(c1);
+
+            Label cl1 = new Label();
+            cl1.Text = "① 连接 Google 账号（Google Drive）";
+            cl1.AutoSize = true;
+            cl1.Location = new Point(18, 12);
+            cl1.Font = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold);
+            cl1.ForeColor = ColText;
+            c1.Controls.Add(cl1);
+
+            lblCloudAccount = new Label();
+            lblCloudAccount.Text = "状态：未登录 Google 账号";
+            lblCloudAccount.AutoSize = false;
+            lblCloudAccount.AutoEllipsis = true;
+            lblCloudAccount.Location = new Point(18, 42);
+            lblCloudAccount.Size = new Size(708, 20);
+            lblCloudAccount.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
+            c1.Controls.Add(lblCloudAccount);
+
+            Label clh = new Label();
+            clh.Text = "首次使用：填入在 Google Cloud 创建的「桌面应用」OAuth 客户端 ID 与密钥，然后点「保存并登录」；无需填写回调地址。";
+            clh.AutoSize = false;
+            clh.Location = new Point(18, 66);
+            clh.Size = new Size(708, 18);
+            clh.ForeColor = ColMuted;
+            clh.Font = new Font("Microsoft YaHei UI", 8.5F);
+            c1.Controls.Add(clh);
+
+            Label cl2 = new Label();
+            cl2.Text = "Client ID";
+            cl2.AutoSize = true;
+            cl2.Location = new Point(18, 98);
+            cl2.ForeColor = Color.FromArgb(55, 65, 81);
+            c1.Controls.Add(cl2);
+
+            txtClientId = new TextBox();
+            txtClientId.Location = new Point(86, 94);
+            txtClientId.Size = new Size(286, 26);
+            c1.Controls.Add(txtClientId);
+
+            Label cl3 = new Label();
+            cl3.Text = "Client Secret";
+            cl3.AutoSize = true;
+            cl3.Location = new Point(382, 98);
+            cl3.ForeColor = Color.FromArgb(55, 65, 81);
+            c1.Controls.Add(cl3);
+
+            txtClientSecret = new TextBox();
+            txtClientSecret.Location = new Point(480, 94);
+            txtClientSecret.Size = new Size(246, 26);
+            txtClientSecret.UseSystemPasswordChar = true;
+            c1.Controls.Add(txtClientSecret);
+
+            btnCloudLogin = new Button();
+            btnCloudLogin.Text = "保存并登录";
+            btnCloudLogin.Location = new Point(18, 130);
+            btnCloudLogin.Size = new Size(140, 30);
+            StyleButton(btnCloudLogin, ColPrimary, Color.White, 9F);
+            btnCloudLogin.Click += delegate { OnCloudLoginClick(); };
+            c1.Controls.Add(btnCloudLogin);
+
+            btnCloudLogout = new Button();
+            btnCloudLogout.Text = "退出登录";
+            btnCloudLogout.Location = new Point(168, 130);
+            btnCloudLogout.Size = new Size(96, 30);
+            StyleButton(btnCloudLogout, Color.FromArgb(243, 244, 246), ColText, 9F);
+            btnCloudLogout.Click += delegate { OnCloudLogoutClick(); };
+            c1.Controls.Add(btnCloudLogout);
+
+            Label cl4 = new Label();
+            cl4.Text = "密钥与授权令牌用 Windows 当前用户加密保存在本机";
+            cl4.AutoSize = true;
+            cl4.Location = new Point(276, 137);
+            cl4.ForeColor = ColMuted;
+            cl4.Font = new Font("Microsoft YaHei UI", 8.5F);
+            c1.Controls.Add(cl4);
+
+            // 卡片 B：上传
+            Panel c2 = MakeCard(new Point(6, 184), new Size(744, 116));
+            tabCloud.Controls.Add(c2);
+
+            Label cl5 = new Label();
+            cl5.Text = "② 上传备份到 Google Drive";
+            cl5.AutoSize = true;
+            cl5.Location = new Point(18, 12);
+            cl5.Font = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold);
+            cl5.ForeColor = ColText;
+            c2.Controls.Add(cl5);
+
+            Label cl6 = new Label();
+            cl6.Text = "备份上传到 Google Drive 的隐藏应用文件夹（仅本程序可见、可读写）。建议先在本地备份页生成备份，再到这里上传。";
+            cl6.AutoSize = false;
+            cl6.Location = new Point(18, 42);
+            cl6.Size = new Size(708, 18);
+            cl6.ForeColor = ColMuted;
+            cl6.Font = new Font("Microsoft YaHei UI", 8.5F);
+            c2.Controls.Add(cl6);
+
+            btnCloudUpload = new Button();
+            btnCloudUpload.Text = "选择备份并上传…";
+            btnCloudUpload.Location = new Point(18, 72);
+            btnCloudUpload.Size = new Size(170, 32);
+            StyleButton(btnCloudUpload, ColPrimary, Color.White, 9F);
+            btnCloudUpload.Click += delegate { OnCloudUploadClick(); };
+            c2.Controls.Add(btnCloudUpload);
+
+            Label cl7 = new Label();
+            cl7.Text = "云端保留最近";
+            cl7.AutoSize = true;
+            cl7.Location = new Point(204, 81);
+            cl7.ForeColor = Color.FromArgb(55, 65, 81);
+            c2.Controls.Add(cl7);
+
+            numKeep = new NumericUpDown();
+            numKeep.Location = new Point(296, 76);
+            numKeep.Size = new Size(56, 26);
+            numKeep.Minimum = 0;
+            numKeep.Maximum = 50;
+            numKeep.Value = 5;
+            numKeep.ValueChanged += delegate { SaveKeepCountOnly(); };
+            c2.Controls.Add(numKeep);
+
+            Label cl8 = new Label();
+            cl8.Text = "份（0 = 不清理）";
+            cl8.AutoSize = true;
+            cl8.Location = new Point(360, 81);
+            cl8.ForeColor = ColMuted;
+            cl8.Font = new Font("Microsoft YaHei UI", 8.5F);
+            c2.Controls.Add(cl8);
+
+            // 卡片 C：云端列表
+            Panel c3 = MakeCard(new Point(6, 308), new Size(744, 212));
+            tabCloud.Controls.Add(c3);
+
+            Label cl9 = new Label();
+            cl9.Text = "③ 云端备份列表";
+            cl9.AutoSize = true;
+            cl9.Location = new Point(18, 12);
+            cl9.Font = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold);
+            cl9.ForeColor = ColText;
+            c3.Controls.Add(cl9);
+
+            lvCloud = new ListView();
+            lvCloud.Location = new Point(18, 40);
+            lvCloud.Size = new Size(708, 126);
+            lvCloud.View = View.Details;
+            lvCloud.FullRowSelect = true;
+            lvCloud.MultiSelect = false;
+            lvCloud.HideSelection = false;
+            lvCloud.GridLines = false;
+            lvCloud.BorderStyle = BorderStyle.FixedSingle;
+            lvCloud.Font = new Font("Microsoft YaHei UI", 8.5F);
+            lvCloud.Columns.Add("备份文件", 380);
+            lvCloud.Columns.Add("大小", 90);
+            lvCloud.Columns.Add("上传时间", 140);
+            lvCloud.DoubleClick += delegate { OnCloudRestoreClick(); };
+            c3.Controls.Add(lvCloud);
+
+            btnCloudRefresh = new Button();
+            btnCloudRefresh.Text = "刷新列表";
+            btnCloudRefresh.Location = new Point(18, 178);
+            btnCloudRefresh.Size = new Size(96, 30);
+            StyleButton(btnCloudRefresh, Color.FromArgb(243, 244, 246), ColText, 9F);
+            btnCloudRefresh.Click += delegate { RefreshCloudList(true); };
+            c3.Controls.Add(btnCloudRefresh);
+
+            btnCloudRestore = new Button();
+            btnCloudRestore.Text = "从云端恢复…";
+            btnCloudRestore.Location = new Point(122, 178);
+            btnCloudRestore.Size = new Size(138, 30);
+            StyleButton(btnCloudRestore, ColOrange, Color.White, 9F);
+            btnCloudRestore.Click += delegate { OnCloudRestoreClick(); };
+            c3.Controls.Add(btnCloudRestore);
+
+            btnCloudDelete = new Button();
+            btnCloudDelete.Text = "删除云端备份";
+            btnCloudDelete.Location = new Point(268, 178);
+            btnCloudDelete.Size = new Size(120, 30);
+            StyleButton(btnCloudDelete, Color.FromArgb(243, 244, 246), ColText, 9F);
+            btnCloudDelete.Click += delegate { OnCloudDeleteClick(); };
+            c3.Controls.Add(btnCloudDelete);
+
+            Label cl10 = new Label();
+            cl10.Text = "下载后回到「备份与恢复（本地）」页确认目标与模式";
+            cl10.AutoSize = false;
+            cl10.Location = new Point(398, 180);
+            cl10.Size = new Size(328, 32);
+            cl10.ForeColor = ColMuted;
+            cl10.Font = new Font("Microsoft YaHei UI", 8.5F);
+            c3.Controls.Add(cl10);
+
             // ---------- 底部状态 ----------
             lblStatus = new Label();
             lblStatus.Text = "就绪";
             lblStatus.AutoSize = false;
             lblStatus.AutoEllipsis = true;
-            lblStatus.Location = new Point(22, 608);
+            lblStatus.Location = new Point(22, 642);
             lblStatus.Size = new Size(736, 18);
             lblStatus.ForeColor = Color.FromArgb(55, 65, 81);
             this.Controls.Add(lblStatus);
 
             progressBar = new ProgressBar();
-            progressBar.Location = new Point(22, 630);
+            progressBar.Location = new Point(22, 664);
             progressBar.Size = new Size(736, 14);
             progressBar.Minimum = 0;
             progressBar.Maximum = 100;
@@ -603,7 +969,7 @@ namespace BrowserExtBackup
             this.Controls.Add(progressBar);
 
             txtLog = new TextBox();
-            txtLog.Location = new Point(22, 650);
+            txtLog.Location = new Point(22, 684);
             txtLog.Size = new Size(736, 66);
             txtLog.Multiline = true;
             txtLog.ReadOnly = true;
@@ -736,6 +1102,17 @@ namespace BrowserExtBackup
             cboSourceProfile.Enabled = !busy && cboSourceProfile.Items.Count > 0;
             rbFull.Enabled = !busy && currentHasReg;
             rbData.Enabled = !busy;
+            if (tabs != null) tabs.Enabled = !busy;
+            if (btnCloudLogin != null) btnCloudLogin.Enabled = !busy;
+            if (btnCloudLogout != null) btnCloudLogout.Enabled = !busy;
+            if (btnCloudUpload != null) btnCloudUpload.Enabled = !busy;
+            if (btnCloudRefresh != null) btnCloudRefresh.Enabled = !busy;
+            if (btnCloudRestore != null) btnCloudRestore.Enabled = !busy;
+            if (btnCloudDelete != null) btnCloudDelete.Enabled = !busy;
+            if (txtClientId != null) txtClientId.Enabled = !busy;
+            if (txtClientSecret != null) txtClientSecret.Enabled = !busy;
+            if (numKeep != null) numKeep.Enabled = !busy;
+            if (lvCloud != null) lvCloud.Enabled = !busy;
             if (busy) { progressBar.Value = 0; progressBar.Style = ProgressBarStyle.Continuous; }
             if (status != null) lblStatus.Text = status;
         }
@@ -1051,6 +1428,369 @@ namespace BrowserExtBackup
 
             MessageBox.Show(this, sb.ToString(), "恢复完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
             if (!string.IsNullOrEmpty(res.SafetyZip)) lblBackupHint.Text = "最近一次保险备份：" + res.SafetyZip;
+        }
+
+        // ------------------------- Google Drive 云备份 -------------------------
+
+        private void LoadCloudConfig()
+        {
+            cloudConfig = DriveCloud.LoadConfig();
+            txtClientId.Text = cloudConfig.ClientId ?? "";
+            txtClientSecret.Text = cloudConfig.ClientSecret ?? "";
+            int keep = cloudConfig.KeepCount;
+            if (keep < 0) keep = 0;
+            if (keep > 50) keep = 50;
+            numKeep.Value = keep;
+            UpdateCloudAccountLabel();
+        }
+
+        private void UpdateCloudAccountLabel()
+        {
+            if (DriveCloud.IsAuthorized(cloudConfig))
+            {
+                lblCloudAccount.Text = "状态：已授权 Google Drive（Google 账号已登录，点「刷新列表」查看云端备份）";
+                lblCloudAccount.ForeColor = Color.FromArgb(22, 101, 52);
+            }
+            else
+            {
+                lblCloudAccount.Text = "状态：未登录 Google 账号";
+                lblCloudAccount.ForeColor = Color.FromArgb(185, 28, 28);
+            }
+        }
+
+        private bool SaveCloudFields(bool requireCreds)
+        {
+            string cid = (txtClientId.Text ?? "").Trim();
+            string csec = (txtClientSecret.Text ?? "").Trim();
+            if (requireCreds && (cid.Length == 0 || csec.Length == 0))
+            {
+                MessageBox.Show(this, "请先填写 Google OAuth 客户端的 Client ID 和 Client Secret。\n\n创建步骤见「使用说明.md」的「Google Drive 云备份」章节。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+            if (cloudConfig == null) cloudConfig = new CloudConfig();
+            if (cloudConfig.ClientId != cid || cloudConfig.ClientSecret != csec)
+            {
+                cloudConfig.ClientId = cid;
+                cloudConfig.ClientSecret = csec;
+                cloudConfig.RefreshToken = "";
+                cloudConfig.AccessToken = "";
+                cloudConfig.ExpiresAtUnix = 0;
+            }
+            cloudConfig.KeepCount = (int)numKeep.Value;
+            try { DriveCloud.SaveConfig(cloudConfig); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "保存云备份配置失败：" + ex.Message, "提示", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return false;
+            }
+            return true;
+        }
+
+        private void SaveKeepCountOnly()
+        {
+            try
+            {
+                if (cloudConfig == null) return;
+                int v = (int)numKeep.Value;
+                if (cloudConfig.KeepCount != v) { cloudConfig.KeepCount = v; DriveCloud.SaveConfig(cloudConfig); }
+            }
+            catch { }
+        }
+
+        private void CloudProgress(string msg, int pct)
+        {
+            try
+            {
+                if (this.IsDisposed) return;
+                this.BeginInvoke(new Action(delegate()
+                {
+                    if (working)
+                    {
+                        if (msg != null) lblStatus.Text = msg;
+                        if (pct >= 0 && pct <= 100) progressBar.Value = pct;
+                    }
+                }));
+            }
+            catch { }
+        }
+
+        private string FormatCloudTime(string s)
+        {
+            DateTime dt = DriveCloud.ParseTime(s);
+            if (dt == DateTime.MinValue) return s ?? "";
+            return dt.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+        }
+
+        private void OnCloudLoginClick()
+        {
+            if (working) return;
+            if (!SaveCloudFields(true)) return;
+            CloudConfig cfg = cloudConfig;
+            SetWorking(true, "正在等待浏览器完成 Google 授权…");
+            Log("打开浏览器进行 Google 授权（Google Drive，drive.file 权限）…");
+            Thread t = new Thread(delegate()
+            {
+                try
+                {
+                    DriveCloud.Login(cfg, delegate(string msg)
+                    {
+                        try
+                        {
+                            if (!this.IsDisposed) this.BeginInvoke(new Action(delegate() { if (working && msg != null) lblStatus.Text = msg; }));
+                        }
+                        catch { }
+                    });
+                    try { this.BeginInvoke(new Action(delegate() { OnCloudLoginDone(); })); } catch { }
+                }
+                catch (Exception ex)
+                {
+                    try { this.BeginInvoke(new Action(delegate() { OnCloudError("Google 登录失败", ex); })); } catch { }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void OnCloudLoginDone()
+        {
+            cloudConfig = DriveCloud.LoadConfig();
+            SetWorking(false, "Google 账号已授权");
+            UpdateCloudAccountLabel();
+            Log("Google 账号授权成功，授权令牌已加密保存在本机。");
+            MessageBox.Show(this, "Google 账号授权成功！\n\n接下来：\n• 在「② 上传备份到 Google Drive」点「选择备份并上传…」上传本地备份 zip；\n• 换电脑后用同一 Google 账号登录，点「刷新列表」选择云端备份恢复。", "授权成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            RefreshCloudList(false);
+        }
+
+        private void OnCloudLogoutClick()
+        {
+            if (working) return;
+            if (cloudConfig == null || !DriveCloud.IsAuthorized(cloudConfig))
+            {
+                MessageBox.Show(this, "当前尚未登录 Google 账号。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (MessageBox.Show(this, "退出登录会清除本机保存的 Google 授权令牌。\n\n不会删除云端备份，也不会改动 Google Cloud 里的 OAuth 客户端。\n\n确定退出吗？", "退出登录", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            cloudConfig.RefreshToken = "";
+            cloudConfig.AccessToken = "";
+            cloudConfig.ExpiresAtUnix = 0;
+            DriveCloud.SaveConfig(cloudConfig);
+            cloudFiles.Clear();
+            lvCloud.Items.Clear();
+            UpdateCloudAccountLabel();
+            Log("已退出 Google 账号（本机授权令牌已清除）。");
+        }
+
+        private void OnCloudUploadClick()
+        {
+            if (working) return;
+            if (!SaveCloudFields(true)) return;
+            if (!DriveCloud.IsAuthorized(cloudConfig))
+            {
+                MessageBox.Show(this, "请先点击「保存并登录」，在浏览器里完成 Google 账号授权后，再上传备份。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            using (OpenFileDialog ofd = new OpenFileDialog())
+            {
+                ofd.Title = "选择要上传到 Google Drive 的备份文件";
+                ofd.Filter = "备份文件 (*.zip)|*.zip";
+                ofd.CheckFileExists = true;
+                ofd.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                if (!string.IsNullOrEmpty(txtZip.Text) && File.Exists(txtZip.Text))
+                {
+                    ofd.InitialDirectory = Path.GetDirectoryName(txtZip.Text);
+                    ofd.FileName = Path.GetFileName(txtZip.Text);
+                }
+                if (ofd.ShowDialog(this) != DialogResult.OK) return;
+                StartCloudUpload(ofd.FileName);
+            }
+        }
+
+        private void StartCloudUpload(string path)
+        {
+            cloudConfig.KeepCount = (int)numKeep.Value;
+            try { DriveCloud.SaveConfig(cloudConfig); } catch { }
+            CloudConfig cfg = cloudConfig;
+            SetWorking(true, "正在上传到 Google Drive…");
+            Log("开始上传到 Google Drive：" + path);
+            Thread t = new Thread(delegate()
+            {
+                try
+                {
+                    CloudFileInfo f = DriveCloud.UploadBackup(cfg, path, delegate(string msg, int pct) { CloudProgress(msg, pct); });
+                    int pruned = 0;
+                    int keep = cfg.KeepCount;
+                    if (keep > 0)
+                    {
+                        try
+                        {
+                            List<CloudFileInfo> all = DriveCloud.ListBackups(cfg, null);
+                            pruned = DriveCloud.PruneOldBackups(cfg, keep, all, null).Count;
+                        }
+                        catch { }
+                    }
+                    try { this.BeginInvoke(new Action(delegate() { OnCloudUploadDone(f, pruned); })); } catch { }
+                }
+                catch (Exception ex)
+                {
+                    try { this.BeginInvoke(new Action(delegate() { OnCloudError("上传到 Google Drive 失败", ex); })); } catch { }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void OnCloudUploadDone(CloudFileInfo f, int pruned)
+        {
+            cloudConfig = DriveCloud.LoadConfig();
+            SetWorking(false, "云端上传完成");
+            progressBar.Value = 100;
+            string extra = pruned > 0 ? "\n已按「保留最近 " + cloudConfig.KeepCount + " 份」清理旧备份 " + pruned + " 份。" : "";
+            Log(string.Format("已上传到 Google Drive：{0}（{1}）{2}", f.Name, Core.FormatSize(f.SizeBytes), pruned > 0 ? "，清理旧备份 " + pruned + " 份" : ""));
+            MessageBox.Show(this,
+                string.Format("已上传到 Google Drive！\n\n文件：{0}\n大小：{1}\n上传时间：{2}{3}\n\n换电脑时在新电脑登录同一 Google 账号，点「刷新列表」即可看到并恢复。", f.Name, Core.FormatSize(f.SizeBytes), FormatCloudTime(f.ModifiedTime), extra),
+                "上传完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            RefreshCloudList(false);
+        }
+
+        private void RefreshCloudList(bool showMessage)
+        {
+            if (working) return;
+            if (cloudConfig == null || !DriveCloud.IsAuthorized(cloudConfig))
+            {
+                if (showMessage) MessageBox.Show(this, "请先填写 OAuth 客户端 ID / 密钥并点击「保存并登录」授权 Google 账号。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            CloudConfig cfg = cloudConfig;
+            SetWorking(true, "正在读取 Google Drive 云端备份列表…");
+            Thread t = new Thread(delegate()
+            {
+                try
+                {
+                    List<CloudFileInfo> files = DriveCloud.ListBackups(cfg, null);
+                    try { this.BeginInvoke(new Action(delegate() { OnCloudListDone(files, showMessage); })); } catch { }
+                }
+                catch (Exception ex)
+                {
+                    try { this.BeginInvoke(new Action(delegate() { OnCloudError("读取云端备份列表失败", ex); })); } catch { }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void OnCloudListDone(List<CloudFileInfo> files, bool showMessage)
+        {
+            SetWorking(false, files.Count == 0 ? "云端还没有备份" : "已读取云端备份：" + files.Count + " 份");
+            PopulateCloudList(files);
+            if (showMessage && files.Count == 0)
+                MessageBox.Show(this, "这个 Google 账号的云端应用文件夹里还没有备份。\n\n请先在「② 上传备份到 Google Drive」上传一份本地备份。", "云端备份", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private void PopulateCloudList(List<CloudFileInfo> files)
+        {
+            cloudFiles = files ?? new List<CloudFileInfo>();
+            lvCloud.BeginUpdate();
+            lvCloud.Items.Clear();
+            foreach (CloudFileInfo f in cloudFiles)
+            {
+                ListViewItem it = new ListViewItem(f.Name ?? "(未命名)");
+                it.SubItems.Add(Core.FormatSize(f.SizeBytes));
+                it.SubItems.Add(FormatCloudTime(f.ModifiedTime));
+                it.Tag = f;
+                lvCloud.Items.Add(it);
+            }
+            lvCloud.EndUpdate();
+        }
+
+        private void OnCloudRestoreClick()
+        {
+            if (working) return;
+            if (lvCloud.SelectedItems.Count == 0)
+            {
+                MessageBox.Show(this, "请先在列表中选中一个云端备份。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            CloudFileInfo f = lvCloud.SelectedItems[0].Tag as CloudFileInfo;
+            if (f == null) return;
+            if (MessageBox.Show(this,
+                string.Format("从 Google Drive 下载并准备恢复：\n\n{0}\n大小：{1}\n上传时间：{2}\n\n下载完成后会切换到「备份与恢复（本地）」页，由你确认目标浏览器、配置与恢复模式后再点「开始恢复」。\n\n确定下载吗？", f.Name, Core.FormatSize(f.SizeBytes), FormatCloudTime(f.ModifiedTime)),
+                "从云端恢复", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+
+            string dir = Path.Combine(Path.GetTempPath(), "BrowserExtBackup_cloud");
+            string safe = f.Name ?? "backup.zip";
+            foreach (char c in Path.GetInvalidFileNameChars()) safe = safe.Replace(c, '_');
+            string dest = Path.Combine(dir, f.Id + "_" + safe);
+            CloudConfig cfg = cloudConfig;
+            SetWorking(true, "正在从 Google Drive 下载…");
+            Log("开始从 Google Drive 下载：" + f.Name);
+            Thread t = new Thread(delegate()
+            {
+                try
+                {
+                    Directory.CreateDirectory(dir);
+                    string p = DriveCloud.DownloadBackup(cfg, f, dest, delegate(string msg, int pct) { CloudProgress(msg, pct); });
+                    try { this.BeginInvoke(new Action(delegate() { OnCloudDownloadDone(p, f); })); } catch { }
+                }
+                catch (Exception ex)
+                {
+                    try { this.BeginInvoke(new Action(delegate() { OnCloudError("从 Google Drive 下载失败", ex); })); } catch { }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void OnCloudDownloadDone(string path, CloudFileInfo f)
+        {
+            SetWorking(false, "云端备份已下载");
+            progressBar.Value = 100;
+            Log("已从云端下载：" + f.Name + " → " + path);
+            tabs.SelectedTab = tabLocal;
+            LoadZipInfo(path);
+            MessageBox.Show(this, "已经从 Google Drive 下载完成，并填入「备份与恢复（本地）」页的恢复区。\n\n请确认目标浏览器、目标配置和恢复模式后，点击「开始恢复」。", "下载完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private void OnCloudDeleteClick()
+        {
+            if (working) return;
+            if (lvCloud.SelectedItems.Count == 0)
+            {
+                MessageBox.Show(this, "请先在列表中选中要删除的云端备份。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            CloudFileInfo f = lvCloud.SelectedItems[0].Tag as CloudFileInfo;
+            if (f == null) return;
+            if (MessageBox.Show(this, "确定从 Google Drive 删除云端备份「" + f.Name + "」吗？\n\n删除后云端无法找回（不影响本机备份和其他云端备份）。", "删除云端备份", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            CloudConfig cfg = cloudConfig;
+            SetWorking(true, "正在删除云端备份…");
+            Thread t = new Thread(delegate()
+            {
+                try
+                {
+                    DriveCloud.DeleteBackup(cfg, f);
+                    try { this.BeginInvoke(new Action(delegate() { OnCloudDeleteDone(f); })); } catch { }
+                }
+                catch (Exception ex)
+                {
+                    try { this.BeginInvoke(new Action(delegate() { OnCloudError("删除云端备份失败", ex); })); } catch { }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void OnCloudDeleteDone(CloudFileInfo f)
+        {
+            SetWorking(false, "已删除云端备份");
+            Log("已从 Google Drive 删除：" + f.Name);
+            RefreshCloudList(false);
+        }
+
+        private void OnCloudError(string title, Exception ex)
+        {
+            SetWorking(false, title);
+            Log(title + "：" + ex.Message);
+            MessageBox.Show(this, title + "：\n\n" + ex.Message, title, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
 
         private void OnWorkError(string title, Exception ex)

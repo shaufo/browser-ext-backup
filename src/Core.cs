@@ -102,7 +102,7 @@ namespace BrowserExtBackup
 
     public static class Core
     {
-        public const string AppVersion = "1.0.0";
+        public const string AppVersion = "1.1.0";
         public const string FormatName = "browser-ext-backup";
         public const char Sep = '\u0001'; // HTML 表格用不到
 
