@@ -1,0 +1,1075 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace BrowserExtBackup
+{
+    public class BrowserInfo
+    {
+        public string Key;
+        public string DisplayName;
+        public string UserDataDir;
+        public string ProcessName;
+        public string ExePath;
+        public override string ToString() { return DisplayName; }
+    }
+
+    public class ExtensionInfo
+    {
+        public string Id;
+        public string Name;
+        public string Version;
+        public string Source;      // 商店 / 解压 / 仅数据
+        public bool HasData;
+        public bool IsKnown;       // 商店或解压安装（"仅数据" 为 false）
+    }
+
+    public class ProfileInfo
+    {
+        public string Name;
+        public string DirPath;
+        public List<ExtensionInfo> Extensions = new List<ExtensionInfo>();
+        public int KnownCount
+        {
+            get
+            {
+                int n = 0;
+                foreach (ExtensionInfo e in Extensions) if (e.IsKnown) n++;
+                return n;
+            }
+        }
+        public int CountAll { get { return Extensions.Count; } }
+    }
+
+    public class BackupOptions
+    {
+        public string UserDataDir;
+        public List<string> ProfileNames = new List<string>();
+        public string OutputZip;
+        public bool IncludeExtensionFiles = true;
+        public bool IncludeRegistration = true;
+        public Action<string, int> Progress;
+    }
+
+    public class BackupResult
+    {
+        public string ZipPath;
+        public long ZipSize;
+        public List<string> Profiles = new List<string>();
+        public int ExtensionCount;
+        public int FileCount;
+        public long SourceBytes;
+        public List<string> Warnings = new List<string>();
+    }
+
+    public class RestoreOptions
+    {
+        public string ZipPath;
+        public string SourceProfile;
+        public string TargetUserDataDir;
+        public string TargetProfile = "Default";
+        public bool RestoreRegistration;
+        public Action<string, int> Progress;
+    }
+
+    public class RestoreResult
+    {
+        public string TargetProfileDir;
+        public int DataGroups;
+        public int ExtensionsCopied;
+        public int StorageIds;
+        public bool RegistrationRestored;
+        public bool RegistrationPresent;
+        public string SafetyZip;
+        public List<string> Warnings = new List<string>();
+    }
+
+    public class BackupInfoView
+    {
+        public string CreatedAt = "";
+        public string Computer = "";
+        public string SourceBrowser = "";
+        public int TotalExtensions = -1;
+        public bool IncludeExtensionFiles;
+        public List<string> Profiles = new List<string>();
+        public bool HasRegistration;
+    }
+
+    public static class Core
+    {
+        public const string AppVersion = "1.0.0";
+        public const string FormatName = "browser-ext-backup";
+        public const char Sep = '\u0001'; // HTML 表格用不到
+
+        private static readonly string[] WholeDataDirs = new string[] {
+            "Extension Rules", "Extension Scripts", "Extension State", "UnpackedExtensions"
+        };
+        private static readonly string[] PerIdDataDirs = new string[] {
+            "Local Extension Settings", "Sync Extension Settings", "Managed Extension Settings"
+        };
+        private static readonly string[] AllDataDirs = new string[] {
+            "Local Extension Settings", "Sync Extension Settings", "Extension Rules",
+            "Extension Scripts", "Extension State", "Managed Extension Settings", "UnpackedExtensions"
+        };
+
+        // ------------------------------------------------------------------
+        // 基础
+        // ------------------------------------------------------------------
+
+        public static string FormatSize(long bytes)
+        {
+            if (bytes < 1024) return bytes.ToString() + " B";
+            if (bytes < 1024L * 1024L) return (bytes / 1024.0).ToString("0.0") + " KB";
+            if (bytes < 1024L * 1024L * 1024L) return (bytes / 1048576.0).ToString("0.0") + " MB";
+            return (bytes / 1073741824.0).ToString("0.00") + " GB";
+        }
+
+        public static string JsonEscape(string s)
+        {
+            if (s == null) return "";
+            StringBuilder sb = new StringBuilder();
+            foreach (char c in s)
+            {
+                switch (c)
+                {
+                    case '\\': sb.Append("\\\\"); break;
+                    case '"': sb.Append("\\\""); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < 32) sb.Append("\\u" + ((int)c).ToString("x4"));
+                        else sb.Append(c);
+                        break;
+                }
+            }
+            return sb.ToString();
+        }
+
+        public static string HtmlEscape(string s)
+        {
+            if (s == null) return "";
+            return s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
+        }
+
+        // ------------------------------------------------------------------
+        // 浏览器 / 配置文件 / 扩展扫描
+        // ------------------------------------------------------------------
+
+        public static string FindExe(string exeName, string[] candidates)
+        {
+            try
+            {
+                string v = Convert.ToString(Microsoft.Win32.Registry.GetValue(
+                    @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\" + exeName, "", null));
+                if (!string.IsNullOrEmpty(v) && File.Exists(v)) return v;
+                v = Convert.ToString(Microsoft.Win32.Registry.GetValue(
+                    @"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\" + exeName, "", null));
+                if (!string.IsNullOrEmpty(v) && File.Exists(v)) return v;
+            }
+            catch { }
+            foreach (string c in candidates)
+            {
+                if (!string.IsNullOrEmpty(c) && File.Exists(c)) return c;
+            }
+            return "";
+        }
+
+        public static List<BrowserInfo> DetectBrowsers()
+        {
+            List<BrowserInfo> list = new List<BrowserInfo>();
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+
+            BrowserInfo chrome = new BrowserInfo();
+            chrome.Key = "chrome";
+            chrome.DisplayName = "Google Chrome";
+            chrome.UserDataDir = Path.Combine(local, @"Google\Chrome\User Data");
+            chrome.ProcessName = "chrome";
+            chrome.ExePath = FindExe("chrome.exe", new string[] {
+                Path.Combine(pf, @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(pf86, @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(local, @"Google\Chrome\Application\chrome.exe")
+            });
+            if (Directory.Exists(chrome.UserDataDir)) list.Add(chrome);
+
+            BrowserInfo edge = new BrowserInfo();
+            edge.Key = "edge";
+            edge.DisplayName = "Microsoft Edge";
+            edge.UserDataDir = Path.Combine(local, @"Microsoft\Edge\User Data");
+            edge.ProcessName = "msedge";
+            edge.ExePath = FindExe("msedge.exe", new string[] {
+                Path.Combine(pf86, @"Microsoft\Edge\Application\msedge.exe"),
+                Path.Combine(pf, @"Microsoft\Edge\Application\msedge.exe")
+            });
+            if (Directory.Exists(edge.UserDataDir)) list.Add(edge);
+
+            return list;
+        }
+
+        public static List<string> ListProfileNames(string userDataDir)
+        {
+            List<string> names = new List<string>();
+            if (!Directory.Exists(userDataDir)) return names;
+            foreach (string dir in Directory.GetDirectories(userDataDir))
+            {
+                string n = Path.GetFileName(dir);
+                if (string.Equals(n, "Default", StringComparison.OrdinalIgnoreCase) ||
+                    n.StartsWith("Profile ", StringComparison.OrdinalIgnoreCase))
+                {
+                    names.Add(n);
+                }
+            }
+            names.Sort(delegate(string a, string b)
+            {
+                if (string.Equals(a, "Default", StringComparison.OrdinalIgnoreCase)) return -1;
+                if (string.Equals(b, "Default", StringComparison.OrdinalIgnoreCase)) return 1;
+                int na = ExtractTrailingNumber(a), nb = ExtractTrailingNumber(b);
+                int c = na.CompareTo(nb);
+                return c != 0 ? c : string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+            });
+            return names;
+        }
+
+        private static int ExtractTrailingNumber(string s)
+        {
+            Match m = Regex.Match(s, "(\\d+)$");
+            if (m.Success)
+            {
+                int n;
+                if (int.TryParse(m.Groups[1].Value, out n)) return n;
+            }
+            return 0;
+        }
+
+        public static List<ProfileInfo> GetProfiles(string userDataDir)
+        {
+            List<ProfileInfo> result = new List<ProfileInfo>();
+            foreach (string name in ListProfileNames(userDataDir))
+            {
+                ProfileInfo p = new ProfileInfo();
+                p.Name = name;
+                p.DirPath = Path.Combine(userDataDir, name);
+                p.Extensions = ScanExtensions(p.DirPath);
+                result.Add(p);
+            }
+            return result;
+        }
+
+        private static string ReadJsonStringField(string json, string field)
+        {
+            if (json == null) return null;
+            Match m = Regex.Match(json, "\"" + Regex.Escape(field) + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+            if (!m.Success) return null;
+            try { return Regex.Unescape(m.Groups[1].Value); }
+            catch { return m.Groups[1].Value; }
+        }
+
+        private static string ResolveMsgName(string rawName, string extDir)
+        {
+            if (rawName == null) return "";
+            if (rawName.StartsWith("__MSG_") && rawName.EndsWith("__") && rawName.Length > 8)
+            {
+                string key = rawName.Substring(6, rawName.Length - 8);
+                string defaultLocale = null;
+                try
+                {
+                    string mp = Path.Combine(extDir, "manifest.json");
+                    if (File.Exists(mp)) defaultLocale = ReadJsonStringField(File.ReadAllText(mp, Encoding.UTF8), "default_locale");
+                }
+                catch { }
+                string[] locales = new string[] { defaultLocale, "zh_CN", "zh", "en" };
+                foreach (string loc in locales)
+                {
+                    if (string.IsNullOrEmpty(loc)) continue;
+                    string mf = Path.Combine(extDir, Path.Combine("_locales", loc));
+                    mf = Path.Combine(mf, "messages.json");
+                    if (!File.Exists(mf)) continue;
+                    try
+                    {
+                        string text = File.ReadAllText(mf, Encoding.UTF8);
+                        Match km = Regex.Match(text, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\\{", RegexOptions.IgnoreCase);
+                        if (!km.Success) continue;
+                        string sub = text.Substring(km.Index, Math.Min(1200, text.Length - km.Index));
+                        Match mm = Regex.Match(sub, "\"message\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"", RegexOptions.IgnoreCase);
+                        if (mm.Success)
+                        {
+                            try { return Regex.Unescape(mm.Groups[1].Value); }
+                            catch { return mm.Groups[1].Value; }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return rawName;
+        }
+
+        private static void FillFromManifest(ExtensionInfo info, string dir)
+        {
+            string mp = Path.Combine(dir, "manifest.json");
+            if (!File.Exists(mp)) return;
+            string json = File.ReadAllText(mp, Encoding.UTF8);
+            string rawName = ReadJsonStringField(json, "name");
+            string ver = ReadJsonStringField(json, "version");
+            if (rawName != null) info.Name = ResolveMsgName(rawName, dir);
+            if (ver != null) info.Version = ver;
+        }
+
+        public static List<ExtensionInfo> ScanExtensions(string profileDir)
+        {
+            List<ExtensionInfo> list = new List<ExtensionInfo>();
+            Dictionary<string, ExtensionInfo> map = new Dictionary<string, ExtensionInfo>(StringComparer.OrdinalIgnoreCase);
+            string storageRoot = Path.Combine(profileDir, "Local Extension Settings");
+
+            // 1. 商店/常规安装（Extensions\<id>\<version>）
+            string extRoot = Path.Combine(profileDir, "Extensions");
+            if (Directory.Exists(extRoot))
+            {
+                foreach (string idDir in Directory.GetDirectories(extRoot))
+                {
+                    string id = Path.GetFileName(idDir);
+                    DirectoryInfo latest = null;
+                    foreach (string vd in Directory.GetDirectories(idDir))
+                    {
+                        if (latest == null || Directory.GetLastWriteTimeUtc(vd) > latest.LastWriteTimeUtc)
+                            latest = new DirectoryInfo(vd);
+                    }
+                    ExtensionInfo info = new ExtensionInfo();
+                    info.Id = id;
+                    info.Name = "";
+                    info.Version = "";
+                    info.Source = "商店";
+                    info.IsKnown = true;
+                    if (latest != null)
+                    {
+                        info.Version = latest.Name;
+                        try { FillFromManifest(info, latest.FullName); } catch { }
+                        if (!string.IsNullOrEmpty(info.Version)) info.Version = info.Version.Trim();
+                    }
+                    if (string.IsNullOrEmpty(info.Name)) info.Name = "（未知扩展）";
+                    info.HasData = Directory.Exists(Path.Combine(storageRoot, id));
+                    list.Add(info);
+                    map[id] = info;
+                }
+            }
+
+            // 2. 解压安装（UnpackedExtensions）
+            string unRoot = Path.Combine(profileDir, "UnpackedExtensions");
+            if (Directory.Exists(unRoot))
+            {
+                foreach (string d in Directory.GetDirectories(unRoot))
+                {
+                    ExtensionInfo info = new ExtensionInfo();
+                    info.Id = Path.GetFileName(d);
+                    info.Source = "解压";
+                    info.IsKnown = true;
+                    info.HasData = false;
+                    info.Name = info.Id;
+                    try
+                    {
+                        string[] mfs = Directory.GetFiles(d, "manifest.json", SearchOption.AllDirectories);
+                        if (mfs.Length > 0)
+                        {
+                            string json = File.ReadAllText(mfs[0], Encoding.UTF8);
+                            string rawName = ReadJsonStringField(json, "name");
+                            string ver = ReadJsonStringField(json, "version");
+                            if (rawName != null) info.Name = ResolveMsgName(rawName, Path.GetDirectoryName(mfs[0]));
+                            if (ver != null) info.Version = ver;
+                        }
+                    }
+                    catch { }
+                    list.Add(info);
+                }
+            }
+
+            // 3. 只有本地存储数据的扩展 ID（已卸载残留或开发版）
+            if (Directory.Exists(storageRoot))
+            {
+                foreach (string d in Directory.GetDirectories(storageRoot))
+                {
+                    string id = Path.GetFileName(d);
+                    if (map.ContainsKey(id)) continue;
+                    bool dup = false;
+                    foreach (ExtensionInfo e in list) if (string.Equals(e.Id, id, StringComparison.OrdinalIgnoreCase)) { dup = true; break; }
+                    if (dup) continue;
+                    ExtensionInfo info = new ExtensionInfo();
+                    info.Id = id;
+                    info.Name = "（仅本地数据，未找到扩展本体）";
+                    info.Version = "";
+                    info.Source = "仅数据";
+                    info.IsKnown = false;
+                    info.HasData = true;
+                    list.Add(info);
+                }
+            }
+            return list;
+        }
+
+        // ------------------------------------------------------------------
+        // 进程控制
+        // ------------------------------------------------------------------
+
+        public static bool IsProcessRunning(string procName)
+        {
+            try { return Process.GetProcessesByName(procName).Length > 0; }
+            catch { return false; }
+        }
+
+        public static int CloseProcessesGracefully(string procName, int waitMs)
+        {
+            try
+            {
+                foreach (Process p in Process.GetProcessesByName(procName))
+                {
+                    try { if (p.MainWindowHandle != IntPtr.Zero) p.CloseMainWindow(); } catch { }
+                }
+            }
+            catch { }
+            int waited = 0;
+            while (waited < waitMs && IsProcessRunning(procName))
+            {
+                System.Threading.Thread.Sleep(400);
+                waited += 400;
+            }
+            return Process.GetProcessesByName(procName).Length;
+        }
+
+        public static void KillProcesses(string procName)
+        {
+            try
+            {
+                foreach (Process p in Process.GetProcessesByName(procName))
+                {
+                    try { p.Kill(); } catch { }
+                }
+            }
+            catch { }
+            System.Threading.Thread.Sleep(800);
+        }
+
+        // ------------------------------------------------------------------
+        // 备份
+        // ------------------------------------------------------------------
+
+        private class FileEntry
+        {
+            public string SourcePath;
+            public string EntryName;
+            public long Length;
+        }
+
+        private static void CollectDir(string srcDir, string zipPrefix, List<FileEntry> files, List<string> warnings)
+        {
+            if (!Directory.Exists(srcDir)) return;
+            string fullPrefix = Path.GetFullPath(srcDir);
+            if (!fullPrefix.EndsWith("\\")) fullPrefix += "\\";
+            string[] all;
+            try { all = Directory.GetFiles(srcDir, "*", SearchOption.AllDirectories); }
+            catch (Exception ex) { warnings.Add("枚举失败 " + srcDir + "：" + ex.Message); return; }
+            foreach (string f in all)
+            {
+                try
+                {
+                    // LevelDB 的 LOCK 文件是运行时锁，浏览器关闭后自动重建，备不备份都不影响恢复
+                    if (string.Equals(Path.GetFileName(f), "LOCK", StringComparison.OrdinalIgnoreCase)) continue;
+                    FileInfo fi = new FileInfo(f);
+                    FileEntry fe = new FileEntry();
+                    fe.SourcePath = f;
+                    fe.Length = fi.Length;
+                    string rel = f.Substring(fullPrefix.Length).Replace('\\', '/');
+                    fe.EntryName = zipPrefix + rel;
+                    files.Add(fe);
+                }
+                catch (Exception ex) { warnings.Add(f + "：" + ex.Message); }
+            }
+        }
+
+        private static void AddProfileFiles(string profileDir, string profileName, bool includeExt, bool includeReg,
+            List<FileEntry> files, List<string> warnings)
+        {
+            string pfx = "profiles/" + profileName + "/";
+            foreach (string d in AllDataDirs)
+            {
+                string src = Path.Combine(profileDir, d);
+                if (Directory.Exists(src)) CollectDir(src, pfx + d + "/", files, warnings);
+            }
+            string idb = Path.Combine(profileDir, "IndexedDB");
+            if (Directory.Exists(idb))
+            {
+                foreach (string d in Directory.GetDirectories(idb))
+                {
+                    string n = Path.GetFileName(d);
+                    if (n.StartsWith("chrome-extension_", StringComparison.OrdinalIgnoreCase))
+                        CollectDir(d, pfx + "IndexedDB/" + n + "/", files, warnings);
+                }
+            }
+            if (includeExt)
+            {
+                string ext = Path.Combine(profileDir, "Extensions");
+                if (Directory.Exists(ext)) CollectDir(ext, pfx + "Extensions/", files, warnings);
+            }
+            if (includeReg)
+            {
+                foreach (string f in new string[] { "Preferences", "Secure Preferences" })
+                {
+                    string src = Path.Combine(profileDir, f);
+                    if (File.Exists(src))
+                    {
+                        try
+                        {
+                            FileInfo fi = new FileInfo(src);
+                            FileEntry fe = new FileEntry();
+                            fe.SourcePath = src;
+                            fe.Length = fi.Length;
+                            fe.EntryName = pfx + "_registration/" + f;
+                            files.Add(fe);
+                        }
+                        catch (Exception ex) { warnings.Add(src + "：" + ex.Message); }
+                    }
+                }
+            }
+        }
+
+        private static string BuildInfoJson(BrowserInfo browser, List<ProfileInfo> profiles, bool includeExt)
+        {
+            StringBuilder sb = new StringBuilder();
+            DateTime now = DateTime.Now;
+            sb.Append("{\n");
+            sb.Append("  \"format\": \"" + FormatName + "\",\n");
+            sb.Append("  \"formatVersion\": 2,\n");
+            sb.Append("  \"app\": \"浏览器扩展备份工具\",\n");
+            sb.Append("  \"appVersion\": \"" + AppVersion + "\",\n");
+            sb.Append("  \"createdAt\": \"" + now.ToString("yyyy-MM-dd HH:mm:ss") + "\",\n");
+            sb.Append("  \"computer\": \"" + JsonEscape(Environment.MachineName) + "\",\n");
+            sb.Append("  \"user\": \"" + JsonEscape(Environment.UserName) + "\",\n");
+            sb.Append("  \"sourceBrowser\": \"" + JsonEscape(browser != null ? browser.DisplayName : "") + "\",\n");
+            sb.Append("  \"includeExtensionFiles\": " + (includeExt ? "true" : "false") + ",\n");
+            List<string> names = new List<string>();
+            int totalExt = 0;
+            foreach (ProfileInfo p in profiles) { names.Add(p.Name); totalExt += p.KnownCount; }
+            sb.Append("  \"profileNames\": [" + string.Join(", ", names.Select(delegate(string n) { return "\"" + JsonEscape(n) + "\""; }).ToArray()) + "],\n");
+            sb.Append("  \"totalExtensions\": " + totalExt + ",\n");
+            sb.Append("  \"profiles\": [\n");
+            for (int i = 0; i < profiles.Count; i++)
+            {
+                ProfileInfo p = profiles[i];
+                sb.Append("    {\n");
+                sb.Append("      \"name\": \"" + JsonEscape(p.Name) + "\",\n");
+                sb.Append("      \"extensionCount\": " + p.KnownCount + ",\n");
+                sb.Append("      \"extensions\": [\n");
+                bool first = true;
+                foreach (ExtensionInfo e in p.Extensions)
+                {
+                    if (!e.IsKnown) continue;
+                    if (!first) sb.Append(",\n");
+                    first = false;
+                    sb.Append("        {\"id\": \"" + JsonEscape(e.Id) + "\", \"name\": \"" + JsonEscape(e.Name) + "\", \"version\": \"" + JsonEscape(e.Version) + "\", \"source\": \"" + JsonEscape(e.Source) + "\", \"hasData\": " + (e.HasData ? "true" : "false") + "}");
+                }
+                sb.Append("\n      ]\n    }" + (i < profiles.Count - 1 ? "," : "") + "\n");
+            }
+            sb.Append("  ]\n}\n");
+            return sb.ToString();
+        }
+
+        private static string BuildHtml(BrowserInfo browser, List<ProfileInfo> profiles, bool includeExt)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>扩展清单</title>");
+            sb.Append("<style>body{font-family:'Microsoft YaHei UI','Segoe UI',sans-serif;background:#f4f6fb;color:#1f2937;margin:0;padding:28px;line-height:1.6}");
+            sb.Append(".wrap{max-width:920px;margin:0 auto}h1{font-size:20px;margin:0 0 6px}.sub{color:#6b7280;font-size:13px;margin-bottom:18px}");
+            sb.Append(".card{background:#fff;border-radius:14px;padding:18px 20px;margin-bottom:16px;box-shadow:0 2px 10px rgba(0,0,0,.06)}");
+            sb.Append("h2{font-size:15px;margin:0 0 12px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #eef0f4;vertical-align:top}");
+            sb.Append("th{color:#6b7280;font-weight:600;background:#f9fafb}code{background:#eef2ff;color:#3730a3;padding:1px 5px;border-radius:5px;font-size:12px}");
+            sb.Append("a{color:#2563eb;text-decoration:none}a:hover{text-decoration:underline}.tag{font-size:11px;border-radius:99px;padding:1px 8px;background:#e0e7ff;color:#3730a3}.mut{color:#9ca3af}</style></head><body><div class=\"wrap\">");
+            sb.Append("<h1>扩展清单</h1><div class=\"sub\">备份时间：" + HtmlEscape(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")) + " · 来源浏览器：" + HtmlEscape(browser != null ? browser.DisplayName : "") + " · 电脑：" + HtmlEscape(Environment.MachineName) + "</div>");
+            sb.Append("<div class=\"card\"><h2>换电脑怎么恢复</h2><ol style=\"margin:0;padding-left:20px;font-size:13px\">");
+            sb.Append("<li>在新电脑上用本工具的“开始恢复”选择同一个备份 zip，优先选择“完整迁移”。</li>");
+            sb.Append("<li>如果 Chrome 里个别扩展没出现或被停用：打开 <code>chrome://extensions</code> 开启开发者模式，点“加载已解压的扩展程序”，选择备份解压目录里的 <code>profiles\\Default\\Extensions\\扩展ID\\版本号</code> 文件夹（商店扩展的 manifest 带 key，加载后 ID 不变，原来的设置数据会直接生效）。</li>");
+            sb.Append("<li>或者直接点击下表“商店链接”重新安装同款扩展，安装后本工具恢复的本地设置会自动生效。</li>");
+            sb.Append("</ol></div>");
+            foreach (ProfileInfo p in profiles)
+            {
+                sb.Append("<div class=\"card\"><h2>配置文件：" + HtmlEscape(p.Name) + "（" + p.KnownCount + " 个扩展）</h2>");
+                sb.Append("<table><tr><th>名称</th><th>版本</th><th>来源</th><th>扩展 ID</th><th>本地设置</th><th>商店页面</th></tr>");
+                foreach (ExtensionInfo e in p.Extensions)
+                {
+                    if (!e.IsKnown) continue;
+                    string url = "https://chromewebstore.google.com/detail/" + e.Id;
+                    sb.Append("<tr><td>" + HtmlEscape(e.Name) + "</td><td>" + HtmlEscape(e.Version) + "</td><td><span class=\"tag\">" + HtmlEscape(e.Source) + "</span></td>");
+                    sb.Append("<td><code>" + HtmlEscape(e.Id) + "</code></td><td>" + (e.HasData ? "有" : "<span class=\"mut\">无</span>") + "</td>");
+                    sb.Append("<td>" + (e.Source == "商店" ? "<a href=\"" + url + "\" target=\"_blank\">打开</a>" : "<span class=\"mut\">—</span>") + "</td></tr>");
+                }
+                sb.Append("</table></div>");
+            }
+            sb.Append("<div class=\"sub\">提示：备份里可能包含部分扩展的登录凭据或敏感设置，请勿把备份文件分享给他人。</div>");
+            sb.Append("</div></body></html>");
+            return sb.ToString();
+        }
+
+        private static void AddTextEntry(ZipArchive zip, string entryName, string text)
+        {
+            ZipArchiveEntry e = zip.CreateEntry(entryName, CompressionLevel.Optimal);
+            using (Stream s = e.Open())
+            {
+                byte[] b = new UTF8Encoding(false).GetBytes(text);
+                s.Write(b, 0, b.Length);
+            }
+        }
+
+        public static BackupResult Backup(BackupOptions opt)
+        {
+            if (string.IsNullOrEmpty(opt.UserDataDir) || !Directory.Exists(opt.UserDataDir))
+                throw new Exception("找不到浏览器用户数据目录：" + opt.UserDataDir);
+            if (opt.ProfileNames == null || opt.ProfileNames.Count == 0)
+                throw new Exception("没有选择要备份的配置文件");
+
+            BackupResult result = new BackupResult();
+            result.ZipPath = opt.OutputZip;
+
+            // 重新扫描选中配置
+            List<ProfileInfo> profiles = new List<ProfileInfo>();
+            foreach (string pn in opt.ProfileNames)
+            {
+                string pd = Path.Combine(opt.UserDataDir, pn);
+                if (!Directory.Exists(pd)) { result.Warnings.Add("跳过不存在的配置：" + pn); continue; }
+                ProfileInfo pi = new ProfileInfo();
+                pi.Name = pn;
+                pi.DirPath = pd;
+                pi.Extensions = ScanExtensions(pd);
+                profiles.Add(pi);
+            }
+            if (profiles.Count == 0) throw new Exception("选择的配置文件都不存在");
+
+            List<FileEntry> files = new List<FileEntry>();
+            foreach (ProfileInfo p in profiles)
+                AddProfileFiles(p.DirPath, p.Name, opt.IncludeExtensionFiles, opt.IncludeRegistration, files, result.Warnings);
+
+            long total = 0;
+            foreach (FileEntry fe in files) total += fe.Length;
+            result.SourceBytes = total;
+            result.FileCount = files.Count;
+
+            if (opt.Progress != null) opt.Progress("正在生成备份信息…", 2);
+
+            string outDir = Path.GetDirectoryName(opt.OutputZip);
+            if (!string.IsNullOrEmpty(outDir) && !Directory.Exists(outDir)) Directory.CreateDirectory(outDir);
+            if (File.Exists(opt.OutputZip))
+            {
+                try { File.Delete(opt.OutputZip); }
+                catch (Exception ex) { throw new Exception("无法覆盖已存在的备份文件（可能正被占用）：" + ex.Message); }
+            }
+
+            BrowserInfo browser = null;
+            List<BrowserInfo> bs = DetectBrowsers();
+            foreach (BrowserInfo b in bs) if (string.Equals(b.UserDataDir, opt.UserDataDir, StringComparison.OrdinalIgnoreCase)) browser = b;
+            if (browser == null)
+            {
+                browser = new BrowserInfo();
+                browser.DisplayName = "Chromium 浏览器";
+                browser.UserDataDir = opt.UserDataDir;
+            }
+
+            try
+            {
+                using (FileStream fs = new FileStream(opt.OutputZip, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Create))
+                {
+                    AddTextEntry(zip, "backup-info.json", BuildInfoJson(browser, profiles, opt.IncludeExtensionFiles));
+                    AddTextEntry(zip, "扩展清单.html", BuildHtml(browser, profiles, opt.IncludeExtensionFiles));
+
+                    long done = 0;
+                    int idx = 0;
+                    int lastPct = -1;
+                    foreach (FileEntry fe in files)
+                    {
+                        idx++;
+                        AddFileEntry(zip, fe, result.Warnings);
+                        done += fe.Length;
+                        int pct = total <= 0 ? 99 : (int)(3 + 95.0 * done / total);
+                        if (pct > 99) pct = 99;
+                        if (opt.Progress != null && (pct != lastPct || idx == files.Count))
+                        {
+                            lastPct = pct;
+                            opt.Progress(string.Format("正在打包 {0}/{1}：{2}", idx, files.Count, ShortName(fe)), pct);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                throw new Exception("写入备份文件失败：" + ex.Message);
+            }
+
+            FileInfo zf = new FileInfo(opt.OutputZip);
+            result.ZipSize = zf.Length;
+            int extCount = 0;
+            foreach (ProfileInfo p in profiles) { result.Profiles.Add(p.Name); extCount += p.KnownCount; }
+            result.ExtensionCount = extCount;
+            if (opt.Progress != null) opt.Progress("备份完成", 100);
+            return result;
+        }
+
+        private static string ShortName(FileEntry fe)
+        {
+            string s = fe.EntryName;
+            int i = s.LastIndexOf('/');
+            if (i >= 0 && i < s.Length - 1) return s.Substring(i + 1);
+            return s;
+        }
+
+        private static void AddFileEntry(ZipArchive zip, FileEntry fe, List<string> warnings)
+        {
+            ZipArchiveEntry entry = null;
+            try
+            {
+                entry = zip.CreateEntry(fe.EntryName, CompressionLevel.Optimal);
+                using (Stream outS = entry.Open())
+                using (FileStream inS = new FileStream(fe.SourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = inS.Read(buf, 0, buf.Length)) > 0) outS.Write(buf, 0, n);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (entry != null) { try { entry.Delete(); } catch { } }
+                warnings.Add("跳过无法读取的文件 " + fe.EntryName + "：" + ex.Message.Trim());
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 读取备份信息
+        // ------------------------------------------------------------------
+
+        public static List<string> GetZipProfiles(string zipPath)
+        {
+            List<string> names = new List<string>();
+            using (FileStream fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Read))
+            {
+                foreach (ZipArchiveEntry e in zip.Entries)
+                {
+                    string n = e.FullName.Replace('\\', '/');
+                    if (!n.StartsWith("profiles/")) continue;
+                    string rest = n.Substring("profiles/".Length);
+                    int slash = rest.IndexOf('/');
+                    if (slash <= 0) continue;
+                    string p = rest.Substring(0, slash);
+                    if (!names.Contains(p)) names.Add(p);
+                }
+            }
+            names.Sort(delegate(string a, string b)
+            {
+                if (string.Equals(a, "Default", StringComparison.OrdinalIgnoreCase)) return -1;
+                if (string.Equals(b, "Default", StringComparison.OrdinalIgnoreCase)) return 1;
+                return string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+            });
+            return names;
+        }
+
+        public static bool ZipHasRegistration(string zipPath, string profileName)
+        {
+            string target = "profiles/" + profileName + "/_registration/Preferences";
+            using (FileStream fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Read))
+            {
+                foreach (ZipArchiveEntry e in zip.Entries)
+                    if (string.Equals(e.FullName.Replace('\\', '/'), target, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        public static BackupInfoView ReadBackupInfo(string zipPath)
+        {
+            BackupInfoView v = new BackupInfoView();
+            using (FileStream fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Read))
+            {
+                ZipArchiveEntry info = null;
+                foreach (ZipArchiveEntry e in zip.Entries)
+                {
+                    string n = e.FullName.Replace('\\', '/');
+                    if (string.Equals(n, "backup-info.json", StringComparison.OrdinalIgnoreCase)) { info = e; break; }
+                    if (n.StartsWith("profiles/")) { v.Profiles.Add(n); }
+                }
+                if (info == null) throw new Exception("不是有效的备份文件（缺少 backup-info.json）");
+                string text;
+                using (Stream s = info.Open())
+                using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
+                    text = sr.ReadToEnd();
+                string s1;
+                s1 = ReadJsonStringField(text, "createdAt"); if (s1 != null) v.CreatedAt = s1;
+                s1 = ReadJsonStringField(text, "computer"); if (s1 != null) v.Computer = s1;
+                s1 = ReadJsonStringField(text, "sourceBrowser"); if (s1 != null) v.SourceBrowser = s1;
+                Match m = Regex.Match(text, "\"totalExtensions\"\\s*:\\s*(\\d+)");
+                if (m.Success) int.TryParse(m.Groups[1].Value, out v.TotalExtensions);
+                m = Regex.Match(text, "\"includeExtensionFiles\"\\s*:\\s*(true|false)");
+                if (m.Success) v.IncludeExtensionFiles = m.Groups[1].Value == "true";
+            }
+            v.Profiles = GetZipProfiles(zipPath);
+            if (v.Profiles.Count > 0) v.HasRegistration = ZipHasRegistration(zipPath, v.Profiles[0]);
+            return v;
+        }
+
+        // ------------------------------------------------------------------
+        // 恢复
+        // ------------------------------------------------------------------
+
+        private static void CopyDirectory(string srcDir, string dstDir)
+        {
+            Directory.CreateDirectory(dstDir);
+            foreach (string dir in Directory.GetDirectories(srcDir, "*", SearchOption.AllDirectories))
+            {
+                string rel = dir.Substring(srcDir.Length).TrimStart('\\');
+                Directory.CreateDirectory(Path.Combine(dstDir, rel));
+            }
+            foreach (string file in Directory.GetFiles(srcDir, "*", SearchOption.AllDirectories))
+            {
+                string rel = file.Substring(srcDir.Length).TrimStart('\\');
+                string dst = Path.Combine(dstDir, rel);
+                string parent = Path.GetDirectoryName(dst);
+                if (!Directory.Exists(parent)) Directory.CreateDirectory(parent);
+                File.Copy(file, dst, true);
+            }
+        }
+
+        private static void ReplaceDirectory(string srcDir, string dstDir)
+        {
+            if (Directory.Exists(dstDir)) Directory.Delete(dstDir, true);
+            CopyDirectory(srcDir, dstDir);
+        }
+
+        private static string GetPreRestoreDir()
+        {
+            string baseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BrowserExtBackup");
+            string d = Path.Combine(baseDir, "pre-restore");
+            if (!Directory.Exists(d)) Directory.CreateDirectory(d);
+            return d;
+        }
+
+        private static string CreateSafetyZip(string targetProfileDir, string targetProfile)
+        {
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            string zipPath = Path.Combine(GetPreRestoreDir(), "pre-restore_" + targetProfile + "_" + stamp + ".zip");
+            List<FileEntry> files = new List<FileEntry>();
+            List<string> w = new List<string>();
+            AddProfileFiles(targetProfileDir, targetProfile, false, true, files, w);
+            if (files.Count == 0) return null;
+            using (FileStream fs = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Create))
+            {
+                string info = "{\n  \"format\": \"" + FormatName + "\",\n  \"formatVersion\": 2,\n  \"app\": \"浏览器扩展备份工具\",\n  \"appVersion\": \"" + AppVersion + "\",\n  \"createdAt\": \"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\",\n  \"computer\": \"" + JsonEscape(Environment.MachineName) + "\",\n  \"sourceBrowser\": \"恢复前保险备份\",\n  \"includeExtensionFiles\": false,\n  \"totalExtensions\": 0,\n  \"profiles\": []\n}\n";
+                AddTextEntry(zip, "backup-info.json", info);
+                foreach (FileEntry fe in files)
+                {
+                    try
+                    {
+                        ZipArchiveEntry e = zip.CreateEntry(fe.EntryName, CompressionLevel.Optimal);
+                        using (Stream outS = e.Open())
+                        using (FileStream inS = new FileStream(fe.SourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                        {
+                            byte[] buf = new byte[65536]; int n;
+                            while ((n = inS.Read(buf, 0, buf.Length)) > 0) outS.Write(buf, 0, n);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return zipPath;
+        }
+
+        public static RestoreResult Restore(RestoreOptions opt)
+        {
+            if (!File.Exists(opt.ZipPath)) throw new Exception("找不到备份文件：" + opt.ZipPath);
+            if (string.IsNullOrEmpty(opt.TargetUserDataDir)) throw new Exception("未指定目标浏览器数据目录");
+            if (string.IsNullOrEmpty(opt.TargetProfile)) opt.TargetProfile = "Default";
+
+            RestoreResult result = new RestoreResult();
+            if (opt.Progress != null) opt.Progress("正在读取备份信息…", 3);
+
+            List<string> zipProfiles = GetZipProfiles(opt.ZipPath);
+            if (zipProfiles.Count == 0) throw new Exception("不是有效的备份文件（缺少 profiles 目录）");
+            string srcProfile = opt.SourceProfile;
+            if (string.IsNullOrEmpty(srcProfile) || !zipProfiles.Contains(srcProfile))
+            {
+                srcProfile = zipProfiles.Contains("Default") ? "Default" : zipProfiles[0];
+            }
+            bool hasReg = ZipHasRegistration(opt.ZipPath, srcProfile);
+            result.RegistrationPresent = hasReg;
+
+            string targetProfileDir = Path.Combine(opt.TargetUserDataDir, opt.TargetProfile);
+            result.TargetProfileDir = targetProfileDir;
+            if (!Directory.Exists(targetProfileDir)) Directory.CreateDirectory(targetProfileDir);
+
+            // 1. 保险备份
+            if (opt.Progress != null) opt.Progress("正在为当前扩展数据创建保险备份…", 8);
+            try
+            {
+                result.SafetyZip = CreateSafetyZip(targetProfileDir, opt.TargetProfile);
+            }
+            catch (Exception ex)
+            {
+                result.Warnings.Add("保险备份失败：" + ex.Message);
+            }
+
+            string tempRoot = Path.Combine(Path.GetTempPath(), "BrowserExtBackup_" + Guid.NewGuid().ToString("N"));
+            string stage = Path.Combine(tempRoot, "stage");
+            Directory.CreateDirectory(stage);
+            try
+            {
+                // 2. 解压到临时目录
+                if (opt.Progress != null) opt.Progress("正在解压备份…", 12);
+                string prefix = "profiles/" + srcProfile + "/";
+                using (FileStream fs = new FileStream(opt.ZipPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Read))
+                {
+                    long totalCompressed = 0;
+                    foreach (ZipArchiveEntry e in zip.Entries)
+                    {
+                        string n = e.FullName.Replace('\\', '/');
+                        if (n.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && !n.EndsWith("/")) totalCompressed += e.Length;
+                    }
+                    long done = 0;
+                    int lastPct = -1;
+                    string stageFull = Path.GetFullPath(stage);
+                    foreach (ZipArchiveEntry e in zip.Entries)
+                    {
+                        string n = e.FullName.Replace('\\', '/');
+                        if (!n.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (n.EndsWith("/")) continue;
+                        string rel = n.Substring(prefix.Length);
+                        if (rel.Length == 0) continue;
+                        string dst = Path.GetFullPath(Path.Combine(stage, rel.Replace('/', Path.DirectorySeparatorChar)));
+                        if (!dst.StartsWith(stageFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.Warnings.Add("跳过异常路径：" + n);
+                            continue;
+                        }
+                        string parent = Path.GetDirectoryName(dst);
+                        if (!Directory.Exists(parent)) Directory.CreateDirectory(parent);
+                        using (Stream inS = e.Open())
+                        using (FileStream outS = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None))
+                        {
+                            byte[] buf = new byte[65536]; int r;
+                            while ((r = inS.Read(buf, 0, buf.Length)) > 0) outS.Write(buf, 0, r);
+                        }
+                        done += e.Length;
+                        int pct = totalCompressed <= 0 ? 45 : (int)(12 + 38.0 * done / totalCompressed);
+                        if (pct > 50) pct = 50;
+                        if (opt.Progress != null && pct != lastPct) { lastPct = pct; opt.Progress("正在解压备份…", pct); }
+                    }
+                }
+
+                // 3. 应用扩展数据
+                if (opt.Progress != null) opt.Progress("正在恢复扩展数据…", 55);
+                int step = 0;
+
+                // 3.1 整目录替换
+                foreach (string d in WholeDataDirs)
+                {
+                    string s = Path.Combine(stage, d);
+                    if (Directory.Exists(s))
+                    {
+                        ReplaceDirectory(s, Path.Combine(targetProfileDir, d));
+                        result.DataGroups++;
+                    }
+                    step++;
+                    if (opt.Progress != null) opt.Progress("正在恢复扩展数据：" + d, 55 + step * 2);
+                }
+
+                // 3.2 按扩展 ID 合并
+                foreach (string d in PerIdDataDirs)
+                {
+                    string s = Path.Combine(stage, d);
+                    if (!Directory.Exists(s)) continue;
+                    string td = Path.Combine(targetProfileDir, d);
+                    if (!Directory.Exists(td)) Directory.CreateDirectory(td);
+                    foreach (string sub in Directory.GetDirectories(s))
+                    {
+                        string name = Path.GetFileName(sub);
+                        ReplaceDirectory(sub, Path.Combine(td, name));
+                        result.StorageIds++;
+                    }
+                    result.DataGroups++;
+                }
+
+                // 3.3 IndexedDB（仅扩展专属）
+                string sIdb = Path.Combine(stage, "IndexedDB");
+                if (Directory.Exists(sIdb))
+                {
+                    string tIdb = Path.Combine(targetProfileDir, "IndexedDB");
+                    if (!Directory.Exists(tIdb)) Directory.CreateDirectory(tIdb);
+                    foreach (string sub in Directory.GetDirectories(sIdb))
+                    {
+                        string name = Path.GetFileName(sub);
+                        if (!name.StartsWith("chrome-extension_", StringComparison.OrdinalIgnoreCase)) continue;
+                        ReplaceDirectory(sub, Path.Combine(tIdb, name));
+                        result.DataGroups++;
+                    }
+                }
+
+                // 3.4 扩展程序本体
+                if (opt.Progress != null) opt.Progress("正在恢复扩展程序文件…", 72);
+                string sExt = Path.Combine(stage, "Extensions");
+                if (Directory.Exists(sExt))
+                {
+                    string tExt = Path.Combine(targetProfileDir, "Extensions");
+                    if (!Directory.Exists(tExt)) Directory.CreateDirectory(tExt);
+                    string[] idDirs = Directory.GetDirectories(sExt);
+                    int doneIds = 0;
+                    foreach (string idDir in idDirs)
+                    {
+                        string id = Path.GetFileName(idDir);
+                        foreach (string verDir in Directory.GetDirectories(idDir))
+                        {
+                            string ver = Path.GetFileName(verDir);
+                            ReplaceDirectory(verDir, Path.Combine(Path.Combine(tExt, id), ver));
+                            result.ExtensionsCopied++;
+                        }
+                        doneIds++;
+                        if (opt.Progress != null && idDirs.Length > 0)
+                            opt.Progress("正在恢复扩展程序文件（" + doneIds + "/" + idDirs.Length + "）…", 72 + (int)(18.0 * doneIds / idDirs.Length));
+                    }
+                }
+
+                // 3.5 扩展注册信息（Preferences / Secure Preferences）
+                if (opt.RestoreRegistration)
+                {
+                    string sReg = Path.Combine(stage, "_registration");
+                    if (Directory.Exists(sReg))
+                    {
+                        bool any = false;
+                        foreach (string f in new string[] { "Preferences", "Secure Preferences" })
+                        {
+                            string sf = Path.Combine(sReg, f);
+                            if (File.Exists(sf))
+                            {
+                                File.Copy(sf, Path.Combine(targetProfileDir, f), true);
+                                any = true;
+                            }
+                        }
+                        result.RegistrationRestored = any;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                throw new Exception("恢复过程失败：" + ex.Message);
+            }
+            finally
+            {
+                try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true); } catch { }
+            }
+
+            if (opt.Progress != null) opt.Progress("恢复完成", 100);
+            return result;
+        }
+    }
+}

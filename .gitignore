@@ -1,0 +1,9 @@
+# 编译产物
+*.exe
+*.zip
+*.pdb
+
+# 本地临时文件
+*.log
+temp/
+pre-restore/
