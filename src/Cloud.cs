@@ -71,12 +71,13 @@ namespace BrowserExtBackup
     }
 
     /// <summary>
-    /// Google Drive 云备份：OAuth 2.0（桌面客户端 + 本机回环 + PKCE），
-    /// 备份文件存放在 Drive 的隐藏应用文件夹 appDataFolder，权限 scope 为 drive.file（只能访问本程序创建的文件）。
+    /// Google Drive 云备份：OAuth 2.0（内置桌面客户端 + 本机回环 + PKCE），
+    /// 备份文件存放在 Google Drive 的「浏览器扩展备份」文件夹，权限 scope 为 drive.file（只能访问本程序创建的文件）。
     /// </summary>
     public static class DriveCloud
     {
         public const string Scope = "https://www.googleapis.com/auth/drive.file";
+        public const string FolderName = "浏览器扩展备份";
         private const string AuthEndpoint = "https://accounts.google.com/o/oauth2/v2/auth";
         private const string TokenEndpoint = "https://oauth2.googleapis.com/token";
         private const string DriveApi = "https://www.googleapis.com/drive/v3/files";
@@ -84,6 +85,30 @@ namespace BrowserExtBackup
 
         public static string ConfigDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BrowserExtBackup"); } }
         public static string ConfigFile { get { return Path.Combine(ConfigDir, "cloud.json"); } }
+
+        /// <summary>当前 exe 是否内置了 OAuth 桌面客户端（正式发布版由 build.ps1 注入）。</summary>
+        public static bool HasBuiltInClient
+        {
+            get { return !string.IsNullOrEmpty(OAuthSecrets.ClientId) && !string.IsNullOrEmpty(OAuthSecrets.ClientSecret); }
+        }
+
+        /// <summary>优先使用本地保存的自定义客户端（高级/排障），否则使用内置客户端。</summary>
+        public static string GetEffectiveClientId(CloudConfig cfg)
+        {
+            if (cfg != null && !string.IsNullOrEmpty(cfg.ClientId) && !string.IsNullOrEmpty(cfg.ClientSecret)) return cfg.ClientId;
+            return OAuthSecrets.ClientId ?? "";
+        }
+
+        public static string GetEffectiveClientSecret(CloudConfig cfg)
+        {
+            if (cfg != null && !string.IsNullOrEmpty(cfg.ClientId) && !string.IsNullOrEmpty(cfg.ClientSecret)) return cfg.ClientSecret;
+            return OAuthSecrets.ClientSecret ?? "";
+        }
+
+        public static bool HasClient(CloudConfig cfg)
+        {
+            return !string.IsNullOrEmpty(GetEffectiveClientId(cfg)) && !string.IsNullOrEmpty(GetEffectiveClientSecret(cfg));
+        }
 
         static DriveCloud()
         {
@@ -156,8 +181,7 @@ namespace BrowserExtBackup
 
         public static bool IsAuthorized(CloudConfig cfg)
         {
-            return cfg != null && !string.IsNullOrEmpty(cfg.ClientId) && !string.IsNullOrEmpty(cfg.ClientSecret)
-                && !string.IsNullOrEmpty(cfg.RefreshToken);
+            return HasClient(cfg) && !string.IsNullOrEmpty(cfg.RefreshToken);
         }
 
         // ------------------------------------------------------------------
@@ -235,10 +259,12 @@ namespace BrowserExtBackup
         }
 
         /// <summary>打开系统浏览器让用户登录 Google 并授权 drive.file，本机回环接收授权码后换取 refresh token。</summary>
-        public static void Login(CloudConfig cfg, Action<string> log)
+        public static void Login(CloudConfig cfg, Action<string> log, bool logAuthUrl = false)
         {
-            if (string.IsNullOrEmpty(cfg.ClientId) || string.IsNullOrEmpty(cfg.ClientSecret))
-                throw new CloudException("请先填写 Google OAuth 客户端 ID 和密钥。");
+            string clientId = GetEffectiveClientId(cfg);
+            string clientSecret = GetEffectiveClientSecret(cfg);
+            if (string.IsNullOrEmpty(clientId) || string.IsNullOrEmpty(clientSecret))
+                throw new CloudException("当前程序没有内置 Google 登录凭据。请使用官方发布的 exe，或在命令行用 --drive-config 配置自定义 OAuth 客户端。");
 
             TcpListener listener;
             int port;
@@ -258,7 +284,7 @@ namespace BrowserExtBackup
             string state = Base64Url(RandomBytes(16));
 
             string url = AuthEndpoint
-                + "?client_id=" + Uri.EscapeDataString(cfg.ClientId)
+                + "?client_id=" + Uri.EscapeDataString(clientId)
                 + "&redirect_uri=" + Uri.EscapeDataString(redirectUri)
                 + "&response_type=code"
                 + "&scope=" + Uri.EscapeDataString(Scope)
@@ -274,6 +300,7 @@ namespace BrowserExtBackup
             try
             {
                 if (log != null) log("已在浏览器打开 Google 授权页面，请登录并允许访问…");
+                if (logAuthUrl && log != null) log("AUTH_URL " + url);
                 try { Process.Start(url); }
                 catch (Exception ex) { throw new CloudException("无法打开默认浏览器：" + ex.Message); }
 
@@ -334,8 +361,8 @@ namespace BrowserExtBackup
 
             Dictionary<string, string> fields = new Dictionary<string, string>();
             fields["code"] = code;
-            fields["client_id"] = cfg.ClientId;
-            fields["client_secret"] = cfg.ClientSecret;
+            fields["client_id"] = clientId;
+            fields["client_secret"] = clientSecret;
             fields["redirect_uri"] = redirectUri;
             fields["grant_type"] = "authorization_code";
             fields["code_verifier"] = verifier;
@@ -401,9 +428,9 @@ namespace BrowserExtBackup
         private static string DescribeOAuthError(string code, string desc)
         {
             if (code == "invalid_grant")
-                return "Google 授权已失效或被撤销（refresh token 过期、修改了密码或在 Google 账号里取消了授权）。请点击「保存并登录」重新授权。";
+                return "Google 授权已失效或被撤销（refresh token 过期、修改了密码或在 Google 账号里取消了授权）。请点击「登录 Google 账号」重新授权。";
             if (code == "invalid_client" || code == "unauthorized_client")
-                return "OAuth 客户端 ID 或密钥不正确（" + desc + "）。请核对 Google Cloud 中「桌面应用」类型的客户端凭据。";
+                return "OAuth 客户端凭据无效（" + desc + "）。请检查自定义 OAuth 客户端配置，或改用官方发布的内置版本。";
             if (code == "redirect_uri_mismatch")
                 return "OAuth 客户端类型不正确：请确认创建的是「桌面应用（Desktop app）」类型的 OAuth 客户端 ID。";
             if (code == "access_denied")
@@ -414,15 +441,17 @@ namespace BrowserExtBackup
         private static string EnsureAccessToken(CloudConfig cfg)
         {
             if (cfg == null) throw new CloudException("Google 云配置为空。");
-            if (string.IsNullOrEmpty(cfg.ClientId) || string.IsNullOrEmpty(cfg.ClientSecret))
-                throw new CloudException("请先填写 Google OAuth 客户端 ID 和密钥。");
+            string clientId = GetEffectiveClientId(cfg);
+            string clientSecret = GetEffectiveClientSecret(cfg);
+            if (string.IsNullOrEmpty(clientId) || string.IsNullOrEmpty(clientSecret))
+                throw new CloudException("当前程序没有内置 Google 登录凭据。请使用官方发布的 exe，或在命令行用 --drive-config 配置自定义 OAuth 客户端。");
             long now = NowUnix();
             if (!string.IsNullOrEmpty(cfg.AccessToken) && cfg.ExpiresAtUnix > now + 30) return cfg.AccessToken;
             if (string.IsNullOrEmpty(cfg.RefreshToken))
-                throw new CloudException("尚未登录 Google 账号，请先点击「保存并登录」完成授权。");
+                throw new CloudException("尚未登录 Google 账号，请先点击「登录 Google 账号」完成授权。");
             Dictionary<string, string> fields = new Dictionary<string, string>();
-            fields["client_id"] = cfg.ClientId;
-            fields["client_secret"] = cfg.ClientSecret;
+            fields["client_id"] = clientId;
+            fields["client_secret"] = clientSecret;
             fields["refresh_token"] = cfg.RefreshToken;
             fields["grant_type"] = "refresh_token";
             TokenResponse tr = PostToken(fields);
@@ -509,7 +538,7 @@ namespace BrowserExtBackup
             string body = WebErrorBody(we);
             string msg = ExtractApiError(body, we.Message);
             if (status == 401)
-                return new CloudException(prefix + "：Google 授权失效，请重新点击「保存并登录」授权。（" + msg + "）");
+                return new CloudException(prefix + "：Google 授权失效，请重新点击「登录 Google 账号」授权。（" + msg + "）");
             if (status == 403)
                 return new CloudException(prefix + "：没有权限或已达到 Google Drive 限制（" + msg + "）。请确认已在 Google Cloud 启用 Google Drive API。");
             if (status == 404)
@@ -530,6 +559,55 @@ namespace BrowserExtBackup
         }
 
         // ------------------------------------------------------------------
+        // 备份文件夹（My Drive / 浏览器扩展备份，由本程序创建，仅本程序可见）
+        // ------------------------------------------------------------------
+        private static string EnsureBackupFolder(CloudConfig cfg, string token, Action<string, int> progress)
+        {
+            if (progress != null) progress("正在定位 Google Drive 备份文件夹…", 0);
+            string q = "trashed=false and mimeType='application/vnd.google-apps.folder' and name='" + FolderName.Replace("'", "\\'") + "'";
+            string url = DriveApi + "?spaces=drive&q=" + Uri.EscapeDataString(q)
+                + "&pageSize=10&fields=" + Uri.EscapeDataString("files(id,name)");
+            DriveFileListResponse found;
+            try
+            {
+                HttpWebRequest req = CreateApiRequest(url, "GET", token);
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    string text = ReadResponseText(resp);
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    found = js.Deserialize<DriveFileListResponse>(text);
+                }
+            }
+            catch (WebException we) { throw ApiError(we, "读取 Google Drive 备份文件夹失败"); }
+            if (found != null && found.files != null && found.files.Count > 0 && !string.IsNullOrEmpty(found.files[0].Id))
+                return found.files[0].Id;
+
+            Dictionary<string, object> meta = new Dictionary<string, object>();
+            meta["name"] = FolderName;
+            meta["mimeType"] = "application/vnd.google-apps.folder";
+            meta["description"] = "浏览器扩展备份工具的云端备份文件";
+            Dictionary<string, string> props = new Dictionary<string, string>();
+            props["app"] = "browser-ext-backup";
+            meta["appProperties"] = props;
+            JavaScriptSerializer js2 = new JavaScriptSerializer();
+            byte[] metaBytes = Encoding.UTF8.GetBytes(js2.Serialize(meta));
+            string createUrl = DriveApi + "?fields=id,name";
+            HttpWebRequest create = CreateApiRequest(createUrl, "POST", token);
+            create.ContentType = "application/json; charset=UTF-8";
+            create.ContentLength = metaBytes.Length;
+            string respText;
+            try
+            {
+                using (Stream s = create.GetRequestStream()) s.Write(metaBytes, 0, metaBytes.Length);
+                using (HttpWebResponse resp = (HttpWebResponse)create.GetResponse())
+                    respText = ReadResponseText(resp);
+            }
+            catch (WebException we) { throw ApiError(we, "创建 Google Drive 备份文件夹失败"); }
+            string folderId = ExtractId(respText, FolderName);
+            return folderId;
+        }
+
+        // ------------------------------------------------------------------
         // 上传（可恢复上传 resumable upload，大文件流式上传）
         // ------------------------------------------------------------------
         public static CloudFileInfo UploadBackup(CloudConfig cfg, string zipPath, Action<string, int> progress)
@@ -538,12 +616,13 @@ namespace BrowserExtBackup
             long len = new FileInfo(zipPath).Length;
             if (len <= 0) throw new CloudException("备份文件为空，无法上传。");
             string token = EnsureAccessToken(cfg);
+            string folderId = EnsureBackupFolder(cfg, token, progress);
 
             if (progress != null) progress("正在初始化云端的断点续传会话…", 0);
 
             Dictionary<string, object> meta = new Dictionary<string, object>();
             meta["name"] = Path.GetFileName(zipPath);
-            meta["parents"] = new string[] { "appDataFolder" };
+            meta["parents"] = new string[] { folderId };
             meta["description"] = "浏览器扩展备份 · " + Environment.MachineName + " · " + DateTime.Now.ToString("yyyy-MM-dd HH:mm");
             Dictionary<string, string> props = new Dictionary<string, string>();
             props["app"] = "browser-ext-backup";
@@ -626,13 +705,15 @@ namespace BrowserExtBackup
             List<CloudFileInfo> result = new List<CloudFileInfo>();
             if (progress != null) progress("正在读取 Google Drive 云端备份列表…", 0);
             string token = EnsureAccessToken(cfg);
+            string folderId = EnsureBackupFolder(cfg, token, progress);
             string pageToken = "";
             int pages = 0;
             while (true)
             {
                 pages++;
                 if (pages > 20) break;
-                string url = DriveApi + "?spaces=appDataFolder&q=" + Uri.EscapeDataString("trashed=false")
+                string q = "'" + folderId.Replace("'", "\\'") + "' in parents and trashed=false";
+                string url = DriveApi + "?spaces=drive&q=" + Uri.EscapeDataString(q)
                     + "&orderBy=" + Uri.EscapeDataString("modifiedTime desc")
                     + "&pageSize=100&fields=" + Uri.EscapeDataString("files(id,name,size,modifiedTime,description),nextPageToken")
                     + (string.IsNullOrEmpty(pageToken) ? "" : "&pageToken=" + Uri.EscapeDataString(pageToken));

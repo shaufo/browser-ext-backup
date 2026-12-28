@@ -7,3 +7,7 @@
 *.log
 temp/
 pre-restore/
+
+# 本地 OAuth 客户端凭据（仅构建时注入 exe，不进公开仓库）
+oauth-client.local.json
+oauth-client.local.json.*

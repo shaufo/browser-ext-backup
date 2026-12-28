@@ -98,8 +98,9 @@ namespace BrowserExtBackup
             Console.WriteLine("        [--source-profile Default] [--mode full|data] [--user-data-dir <目录>]");
             Console.WriteLine("        [--kill] [--force-kill] [--no-process-check] [--quiet]");
             Console.WriteLine("  --- Google Drive 云备份 ---");
-            Console.WriteLine("  浏览器扩展备份.exe --drive-config <ClientID> <ClientSecret>   保存 OAuth 客户端凭据");
-            Console.WriteLine("  浏览器扩展备份.exe --drive-login         打开浏览器登录 Google 并授权");
+            Console.WriteLine("  浏览器扩展备份.exe --drive-config default    清除自定义 OAuth 客户端，改用内置客户端");
+            Console.WriteLine("  浏览器扩展备份.exe --drive-config <ClientID> <ClientSecret>   高级：使用自定义 OAuth 客户端凭据");
+            Console.WriteLine("  浏览器扩展备份.exe --drive-login         打开浏览器登录 Google 账号并授权（内置客户端一键登录）");
             Console.WriteLine("  浏览器扩展备份.exe --drive-status        查看云备份授权状态");
             Console.WriteLine("  浏览器扩展备份.exe --drive-list          列出 Google Drive 上的备份");
             Console.WriteLine("  浏览器扩展备份.exe --drive-upload <备份.zip> [--keep N] [--quiet]");
@@ -315,8 +316,20 @@ namespace BrowserExtBackup
 
         static int CmdDriveConfig(string[] args)
         {
-            if (args.Length < 3) throw new Exception("用法：--drive-config <ClientID> <ClientSecret>");
+            if (args.Length < 2) throw new Exception("用法：--drive-config <ClientID> <ClientSecret>，或 --drive-config default");
             CloudConfig cfg = DriveCloud.LoadConfig();
+            if (string.Equals(args[1], "default", StringComparison.OrdinalIgnoreCase) || args[1] == "内置")
+            {
+                cfg.ClientId = "";
+                cfg.ClientSecret = "";
+                cfg.RefreshToken = "";
+                cfg.AccessToken = "";
+                cfg.ExpiresAtUnix = 0;
+                DriveCloud.SaveConfig(cfg);
+                Console.WriteLine("OK client={0} saved={1}", DriveCloud.HasBuiltInClient ? "builtin" : "(none)", DriveCloud.ConfigFile);
+                return 0;
+            }
+            if (args.Length < 3) throw new Exception("用法：--drive-config <ClientID> <ClientSecret>");
             string cid = args[1].Trim(), csec = args[2].Trim();
             if (cid.Length == 0 || csec.Length == 0) throw new Exception("ClientID / ClientSecret 不能为空");
             if (cfg.ClientId != cid || cfg.ClientSecret != csec)
@@ -335,7 +348,7 @@ namespace BrowserExtBackup
         static int CmdDriveLogin()
         {
             CloudConfig cfg = DriveCloud.LoadConfig();
-            DriveCloud.Login(cfg, delegate(string msg) { Console.WriteLine(msg); });
+            DriveCloud.Login(cfg, delegate(string msg) { Console.WriteLine(msg); }, true);
             Console.WriteLine("OK authorized");
             return 0;
         }
@@ -343,9 +356,14 @@ namespace BrowserExtBackup
         static int CmdDriveStatus()
         {
             CloudConfig cfg = DriveCloud.LoadConfig();
+            bool manual = !string.IsNullOrEmpty(cfg.ClientId) && !string.IsNullOrEmpty(cfg.ClientSecret);
+            string source = manual ? "manual" : (DriveCloud.HasBuiltInClient ? "builtin" : "none");
+            string cid = DriveCloud.GetEffectiveClientId(cfg);
+            string csec = DriveCloud.GetEffectiveClientSecret(cfg);
             Console.WriteLine("CONFIG_FILE {0}", DriveCloud.ConfigFile);
-            Console.WriteLine("CLIENT_ID {0}", string.IsNullOrEmpty(cfg.ClientId) ? "(空)" : cfg.ClientId);
-            Console.WriteLine("CLIENT_SECRET_SET {0}", string.IsNullOrEmpty(cfg.ClientSecret) ? "no" : "yes");
+            Console.WriteLine("CLIENT_SOURCE {0}", source);
+            Console.WriteLine("CLIENT_ID {0}", string.IsNullOrEmpty(cid) ? "(空)" : cid);
+            Console.WriteLine("CLIENT_SECRET_SET {0}", string.IsNullOrEmpty(csec) ? "no" : "yes");
             Console.WriteLine("AUTHORIZED {0}", DriveCloud.IsAuthorized(cfg) ? "yes" : "no");
             Console.WriteLine("KEEP_COUNT {0}", cfg.KeepCount);
             return 0;
@@ -475,8 +493,6 @@ namespace BrowserExtBackup
         private TabControl tabs;
         private TabPage tabLocal;
         private TabPage tabCloud;
-        private TextBox txtClientId;
-        private TextBox txtClientSecret;
         private Label lblCloudAccount;
         private NumericUpDown numKeep;
         private ListView lvCloud;
@@ -757,8 +773,8 @@ namespace BrowserExtBackup
             p2.Controls.Add(lblRestoreHint);
 
             // ---------- 标签页 2：Google Drive 云备份 ----------
-            // 卡片 A：连接 Google 账号
-            Panel c1 = MakeCard(new Point(6, 8), new Size(744, 168));
+            // 卡片 A：连接 Google 账号（内置 OAuth 客户端，一键登录）
+            Panel c1 = MakeCard(new Point(6, 8), new Size(744, 158));
             tabCloud.Controls.Add(c1);
 
             Label cl1 = new Label();
@@ -779,65 +795,40 @@ namespace BrowserExtBackup
             c1.Controls.Add(lblCloudAccount);
 
             Label clh = new Label();
-            clh.Text = "首次使用：填入在 Google Cloud 创建的「桌面应用」OAuth 客户端 ID 与密钥，然后点「保存并登录」；无需填写回调地址。";
+            clh.Text = "点击下方按钮，在浏览器中选择你的 Google 账号并允许访问 Google Drive。无需填写任何 Client ID 或密钥，授权会自动加密保存在本机。";
             clh.AutoSize = false;
             clh.Location = new Point(18, 66);
-            clh.Size = new Size(708, 18);
+            clh.Size = new Size(708, 36);
             clh.ForeColor = ColMuted;
             clh.Font = new Font("Microsoft YaHei UI", 8.5F);
             c1.Controls.Add(clh);
 
-            Label cl2 = new Label();
-            cl2.Text = "Client ID";
-            cl2.AutoSize = true;
-            cl2.Location = new Point(18, 98);
-            cl2.ForeColor = Color.FromArgb(55, 65, 81);
-            c1.Controls.Add(cl2);
-
-            txtClientId = new TextBox();
-            txtClientId.Location = new Point(86, 94);
-            txtClientId.Size = new Size(286, 26);
-            c1.Controls.Add(txtClientId);
-
-            Label cl3 = new Label();
-            cl3.Text = "Client Secret";
-            cl3.AutoSize = true;
-            cl3.Location = new Point(382, 98);
-            cl3.ForeColor = Color.FromArgb(55, 65, 81);
-            c1.Controls.Add(cl3);
-
-            txtClientSecret = new TextBox();
-            txtClientSecret.Location = new Point(480, 94);
-            txtClientSecret.Size = new Size(246, 26);
-            txtClientSecret.UseSystemPasswordChar = true;
-            c1.Controls.Add(txtClientSecret);
-
             btnCloudLogin = new Button();
-            btnCloudLogin.Text = "保存并登录";
-            btnCloudLogin.Location = new Point(18, 130);
-            btnCloudLogin.Size = new Size(140, 30);
-            StyleButton(btnCloudLogin, ColPrimary, Color.White, 9F);
+            btnCloudLogin.Text = "登录 Google 账号";
+            btnCloudLogin.Location = new Point(18, 112);
+            btnCloudLogin.Size = new Size(176, 34);
+            StyleButton(btnCloudLogin, ColPrimary, Color.White, 9.5F);
             btnCloudLogin.Click += delegate { OnCloudLoginClick(); };
             c1.Controls.Add(btnCloudLogin);
 
             btnCloudLogout = new Button();
             btnCloudLogout.Text = "退出登录";
-            btnCloudLogout.Location = new Point(168, 130);
-            btnCloudLogout.Size = new Size(96, 30);
+            btnCloudLogout.Location = new Point(204, 112);
+            btnCloudLogout.Size = new Size(96, 34);
             StyleButton(btnCloudLogout, Color.FromArgb(243, 244, 246), ColText, 9F);
             btnCloudLogout.Click += delegate { OnCloudLogoutClick(); };
             c1.Controls.Add(btnCloudLogout);
 
             Label cl4 = new Label();
-            cl4.Text = "密钥与授权令牌用 Windows 当前用户加密保存在本机";
+            cl4.Text = "仅申请 drive.file 权限，只能访问本程序创建的备份文件";
             cl4.AutoSize = true;
-            cl4.Location = new Point(276, 137);
+            cl4.Location = new Point(316, 121);
             cl4.ForeColor = ColMuted;
             cl4.Font = new Font("Microsoft YaHei UI", 8.5F);
             c1.Controls.Add(cl4);
 
             // 卡片 B：上传
-            Panel c2 = MakeCard(new Point(6, 184), new Size(744, 116));
+            Panel c2 = MakeCard(new Point(6, 174), new Size(744, 116));
             tabCloud.Controls.Add(c2);
 
             Label cl5 = new Label();
@@ -849,7 +840,7 @@ namespace BrowserExtBackup
             c2.Controls.Add(cl5);
 
             Label cl6 = new Label();
-            cl6.Text = "备份上传到 Google Drive 的隐藏应用文件夹（仅本程序可见、可读写）。建议先在本地备份页生成备份，再到这里上传。";
+            cl6.Text = "备份上传到 Google Drive 的「浏览器扩展备份」文件夹。建议先在本地备份页生成备份，再到这里上传。";
             cl6.AutoSize = false;
             cl6.Location = new Point(18, 42);
             cl6.Size = new Size(708, 18);
@@ -890,7 +881,7 @@ namespace BrowserExtBackup
             c2.Controls.Add(cl8);
 
             // 卡片 C：云端列表
-            Panel c3 = MakeCard(new Point(6, 308), new Size(744, 212));
+            Panel c3 = MakeCard(new Point(6, 298), new Size(744, 212));
             tabCloud.Controls.Add(c3);
 
             Label cl9 = new Label();
@@ -1109,8 +1100,6 @@ namespace BrowserExtBackup
             if (btnCloudRefresh != null) btnCloudRefresh.Enabled = !busy;
             if (btnCloudRestore != null) btnCloudRestore.Enabled = !busy;
             if (btnCloudDelete != null) btnCloudDelete.Enabled = !busy;
-            if (txtClientId != null) txtClientId.Enabled = !busy;
-            if (txtClientSecret != null) txtClientSecret.Enabled = !busy;
             if (numKeep != null) numKeep.Enabled = !busy;
             if (lvCloud != null) lvCloud.Enabled = !busy;
             if (busy) { progressBar.Value = 0; progressBar.Style = ProgressBarStyle.Continuous; }
@@ -1435,8 +1424,6 @@ namespace BrowserExtBackup
         private void LoadCloudConfig()
         {
             cloudConfig = DriveCloud.LoadConfig();
-            txtClientId.Text = cloudConfig.ClientId ?? "";
-            txtClientSecret.Text = cloudConfig.ClientSecret ?? "";
             int keep = cloudConfig.KeepCount;
             if (keep < 0) keep = 0;
             if (keep > 50) keep = 50;
@@ -1448,7 +1435,7 @@ namespace BrowserExtBackup
         {
             if (DriveCloud.IsAuthorized(cloudConfig))
             {
-                lblCloudAccount.Text = "状态：已授权 Google Drive（Google 账号已登录，点「刷新列表」查看云端备份）";
+                lblCloudAccount.Text = "状态：已登录 Google 账号，可上传 / 查看 / 恢复云端备份";
                 lblCloudAccount.ForeColor = Color.FromArgb(22, 101, 52);
             }
             else
@@ -1458,32 +1445,14 @@ namespace BrowserExtBackup
             }
         }
 
-        private bool SaveCloudFields(bool requireCreds)
+        private bool EnsureCloudClient()
         {
-            string cid = (txtClientId.Text ?? "").Trim();
-            string csec = (txtClientSecret.Text ?? "").Trim();
-            if (requireCreds && (cid.Length == 0 || csec.Length == 0))
-            {
-                MessageBox.Show(this, "请先填写 Google OAuth 客户端的 Client ID 和 Client Secret。\n\n创建步骤见「使用说明.md」的「Google Drive 云备份」章节。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return false;
-            }
             if (cloudConfig == null) cloudConfig = new CloudConfig();
-            if (cloudConfig.ClientId != cid || cloudConfig.ClientSecret != csec)
-            {
-                cloudConfig.ClientId = cid;
-                cloudConfig.ClientSecret = csec;
-                cloudConfig.RefreshToken = "";
-                cloudConfig.AccessToken = "";
-                cloudConfig.ExpiresAtUnix = 0;
-            }
-            cloudConfig.KeepCount = (int)numKeep.Value;
-            try { DriveCloud.SaveConfig(cloudConfig); }
-            catch (Exception ex)
-            {
-                MessageBox.Show(this, "保存云备份配置失败：" + ex.Message, "提示", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return false;
-            }
-            return true;
+            if (DriveCloud.HasClient(cloudConfig)) return true;
+            MessageBox.Show(this,
+                "当前程序没有内置 Google 登录凭据。\n\n请使用官方发布的版本；如果是从源码自行编译，可在命令行执行：\n浏览器扩展备份.exe --drive-config <ClientID> <ClientSecret>\n配置自定义 OAuth 客户端后再登录。",
+                "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
         }
 
         private void SaveKeepCountOnly()
@@ -1524,10 +1493,18 @@ namespace BrowserExtBackup
         private void OnCloudLoginClick()
         {
             if (working) return;
-            if (!SaveCloudFields(true)) return;
+            cloudConfig = DriveCloud.LoadConfig();
+            cloudConfig.KeepCount = (int)numKeep.Value;
+            if (!EnsureCloudClient()) return;
+            try { DriveCloud.SaveConfig(cloudConfig); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "保存云备份配置失败：" + ex.Message, "提示", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
             CloudConfig cfg = cloudConfig;
             SetWorking(true, "正在等待浏览器完成 Google 授权…");
-            Log("打开浏览器进行 Google 授权（Google Drive，drive.file 权限）…");
+            Log("打开浏览器登录 Google 账号（Google Drive，drive.file 权限）…");
             Thread t = new Thread(delegate()
             {
                 try
@@ -1554,10 +1531,10 @@ namespace BrowserExtBackup
         private void OnCloudLoginDone()
         {
             cloudConfig = DriveCloud.LoadConfig();
-            SetWorking(false, "Google 账号已授权");
+            SetWorking(false, "Google 账号已登录");
             UpdateCloudAccountLabel();
             Log("Google 账号授权成功，授权令牌已加密保存在本机。");
-            MessageBox.Show(this, "Google 账号授权成功！\n\n接下来：\n• 在「② 上传备份到 Google Drive」点「选择备份并上传…」上传本地备份 zip；\n• 换电脑后用同一 Google 账号登录，点「刷新列表」选择云端备份恢复。", "授权成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, "Google 账号登录成功！\n\n接下来：\n• 在「② 上传备份到 Google Drive」点「选择备份并上传…」上传本地备份 zip；\n• 换电脑后点「登录 Google 账号」用同一个 Google 账号登录，点「刷新列表」选择云端备份恢复。", "登录成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
             RefreshCloudList(false);
         }
 
@@ -1569,7 +1546,7 @@ namespace BrowserExtBackup
                 MessageBox.Show(this, "当前尚未登录 Google 账号。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            if (MessageBox.Show(this, "退出登录会清除本机保存的 Google 授权令牌。\n\n不会删除云端备份，也不会改动 Google Cloud 里的 OAuth 客户端。\n\n确定退出吗？", "退出登录", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            if (MessageBox.Show(this, "退出登录会清除本机保存的 Google 登录授权。\n\n不会删除云端备份。\n\n确定退出吗？", "退出登录", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             cloudConfig.RefreshToken = "";
             cloudConfig.AccessToken = "";
             cloudConfig.ExpiresAtUnix = 0;
@@ -1583,10 +1560,10 @@ namespace BrowserExtBackup
         private void OnCloudUploadClick()
         {
             if (working) return;
-            if (!SaveCloudFields(true)) return;
+            if (cloudConfig == null) cloudConfig = DriveCloud.LoadConfig();
             if (!DriveCloud.IsAuthorized(cloudConfig))
             {
-                MessageBox.Show(this, "请先点击「保存并登录」，在浏览器里完成 Google 账号授权后，再上传备份。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "请先点击「登录 Google 账号」，在浏览器里完成 Google 账号登录和授权后，再上传备份。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             using (OpenFileDialog ofd = new OpenFileDialog())
@@ -1655,9 +1632,10 @@ namespace BrowserExtBackup
         private void RefreshCloudList(bool showMessage)
         {
             if (working) return;
-            if (cloudConfig == null || !DriveCloud.IsAuthorized(cloudConfig))
+            if (cloudConfig == null) cloudConfig = DriveCloud.LoadConfig();
+            if (!DriveCloud.IsAuthorized(cloudConfig))
             {
-                if (showMessage) MessageBox.Show(this, "请先填写 OAuth 客户端 ID / 密钥并点击「保存并登录」授权 Google 账号。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                if (showMessage) MessageBox.Show(this, "请先点击「登录 Google 账号」授权 Google 账号。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             CloudConfig cfg = cloudConfig;
