@@ -67,6 +67,7 @@ namespace BrowserExtBackup
                     case "--info": return CmdInfo(args);
                     case "--backup": return CmdBackup(args);
                     case "--restore": return CmdRestore(args);
+                    case "--fix-permissions": return CmdFixPermissions(args);
                     case "--drive-config": return CmdDriveConfig(args);
                     case "--drive-login": return CmdDriveLogin();
                     case "--drive-status": return CmdDriveStatus();
@@ -97,6 +98,8 @@ namespace BrowserExtBackup
             Console.WriteLine("  浏览器扩展备份.exe --restore <备份.zip> [--browser chrome|edge] [--profile Default]");
             Console.WriteLine("        [--source-profile Default] [--mode full|data] [--user-data-dir <目录>]");
             Console.WriteLine("        [--kill] [--force-kill] [--no-process-check] [--quiet]");
+            Console.WriteLine("  浏览器扩展备份.exe --fix-permissions <备份.zip> [--browser chrome|edge] [--profile Default]");
+            Console.WriteLine("        [--source-profile Default] [--user-data-dir <目录>] [--kill] [--force-kill] [--no-process-check] [--quiet]");
             Console.WriteLine("  --- Google Drive 云备份 ---");
             Console.WriteLine("  浏览器扩展备份.exe --drive-config default    清除自定义 OAuth 客户端，改用内置客户端");
             Console.WriteLine("  浏览器扩展备份.exe --drive-config <ClientID> <ClientSecret>   高级：使用自定义 OAuth 客户端凭据");
@@ -234,6 +237,78 @@ namespace BrowserExtBackup
             return 0;
         }
 
+        static int CmdFixPermissions(string[] args)
+        {
+            if (args.Length < 2) throw new Exception("--fix-permissions 需要指定备份文件路径");
+            string zip = args[1];
+            string browserKey = "chrome", targetProfile = "Default", sourceProfile = null, userDataDir = null;
+            bool kill = false, forceKill = false, noProc = false, quiet = false;
+            for (int i = 2; i < args.Length; i++)
+            {
+                string a = args[i];
+                switch (a)
+                {
+                    case "--browser": browserKey = args[++i]; break;
+                    case "--profile": targetProfile = args[++i]; break;
+                    case "--source-profile": sourceProfile = args[++i]; break;
+                    case "--user-data-dir": userDataDir = args[++i]; break;
+                    case "--kill": kill = true; break;
+                    case "--force-kill": forceKill = true; kill = true; break;
+                    case "--no-process-check": noProc = true; break;
+                    case "--quiet": quiet = true; break;
+                    default: throw new Exception("未知参数：" + a);
+                }
+            }
+            string targetDir;
+            string procName = "";
+            string browserName = "自定义目录";
+            BrowserInfo b = null;
+            if (userDataDir != null)
+            {
+                targetDir = userDataDir;
+            }
+            else
+            {
+                b = FindBrowser(Core.DetectBrowsers(), browserKey);
+                if (b == null) throw new Exception("未检测到浏览器：" + browserKey);
+                targetDir = b.UserDataDir;
+                procName = b.ProcessName;
+                browserName = b.DisplayName;
+            }
+            if (userDataDir == null && !noProc && procName.Length > 0 && Core.IsProcessRunning(procName))
+            {
+                if (!kill) throw new Exception(browserName + " 正在运行，请先完全退出浏览器（或加 --kill / --force-kill 让程序自动关闭）");
+                Console.WriteLine("检测到 " + browserName + " 正在运行，尝试关闭…");
+                int remain = Core.CloseProcessesGracefully(procName, 12000);
+                if (remain > 0 && forceKill)
+                {
+                    Core.KillProcesses(procName);
+                    remain = Process.GetProcessesByName(procName).Length;
+                }
+                if (remain > 0) throw new Exception("仍有 " + remain + " 个浏览器进程未退出，请手动退出后重试（或加 --force-kill）");
+            }
+            RestoreOptions opt = new RestoreOptions();
+            opt.ZipPath = zip;
+            opt.SourceProfile = sourceProfile;
+            opt.TargetUserDataDir = targetDir;
+            opt.TargetProfile = targetProfile;
+            opt.BrowserExePath = b == null ? "" : b.ExePath;
+            int lastPct = -1;
+            opt.Progress = delegate(string msg, int pct)
+            {
+                if (quiet) return;
+                if (pct >= 100 || pct - lastPct >= 10 || pct <= 10) { lastPct = pct; Console.WriteLine("[{0,3}%] {1}", pct, msg); }
+            };
+            PermissionRepairResult res = Core.RepairPermissions(opt);
+            Console.WriteLine("OK targetDir={0}", Path.Combine(targetDir, targetProfile));
+            Console.WriteLine("EXTENSIONS_UPDATED {0}", res.ExtensionsUpdated);
+            Console.WriteLine("PERMISSIONS_REFORGED {0}", res.PermissionsReforged);
+            Console.WriteLine("PERMISSION_DETAIL {0}", res.PermissionDetail ?? "");
+            Console.WriteLine("SAFETY_BACKUP {0}", res.SafetyBackup ?? "");
+            foreach (string w in res.Warnings) Console.WriteLine("WARN {0}", w);
+            return 0;
+        }
+
         static int CmdRestore(string[] args)
         {
             if (args.Length < 2) throw new Exception("--restore 需要指定备份文件路径");
@@ -262,13 +337,14 @@ namespace BrowserExtBackup
             string targetDir;
             string procName = "";
             string browserName = "自定义目录";
+            BrowserInfo b = null;
             if (userDataDir != null)
             {
                 targetDir = userDataDir;
             }
             else
             {
-                BrowserInfo b = FindBrowser(Core.DetectBrowsers(), browserKey);
+                b = FindBrowser(Core.DetectBrowsers(), browserKey);
                 if (b == null) throw new Exception("未检测到浏览器：" + browserKey);
                 targetDir = b.UserDataDir;
                 procName = b.ProcessName;
@@ -294,6 +370,7 @@ namespace BrowserExtBackup
             opt.TargetUserDataDir = targetDir;
             opt.TargetProfile = targetProfile;
             opt.RestoreRegistration = (mode == "full");
+            opt.BrowserExePath = b == null ? "" : b.ExePath;
             int lastPct = -1;
             opt.Progress = delegate(string msg, int pct)
             {
@@ -308,6 +385,8 @@ namespace BrowserExtBackup
             Console.WriteLine("EXTENSIONS_COPIED {0}", res.ExtensionsCopied);
             Console.WriteLine("REGISTRATION_PRESENT {0}", res.RegistrationPresent);
             Console.WriteLine("REGISTRATION_RESTORED {0}", res.RegistrationRestored);
+            Console.WriteLine("PERMISSIONS_REFORGED {0}", res.PermissionsReforged);
+            Console.WriteLine("PERMISSION_DETAIL {0}", res.PermissionDetail ?? "");
             Console.WriteLine("SAFETY_ZIP {0}", res.SafetyZip ?? "");
             foreach (string w in res.Warnings) Console.WriteLine("WARN {0}", w);
             return 0;
@@ -483,6 +562,7 @@ namespace BrowserExtBackup
         private RadioButton rbFull;
         private RadioButton rbData;
         private Button btnRestore;
+        private Button btnFixPerm;
         private Label lblRestoreHint;
 
         private Label lblStatus;
@@ -763,15 +843,25 @@ namespace BrowserExtBackup
             btnRestore = new Button();
             btnRestore.Text = "开始恢复";
             btnRestore.Location = new Point(18, 198);
-            btnRestore.Size = new Size(150, 36);
+            btnRestore.Size = new Size(140, 36);
             StyleButton(btnRestore, ColOrange, Color.White, 10F);
             btnRestore.Click += delegate { OnRestoreClick(); };
             p2.Controls.Add(btnRestore);
 
+            btnFixPerm = new Button();
+            btnFixPerm.Text = "仅修复扩展权限";
+            btnFixPerm.Location = new Point(168, 198);
+            btnFixPerm.Size = new Size(160, 36);
+            StyleButton(btnFixPerm, Color.FromArgb(224, 231, 255), Color.FromArgb(55, 48, 163), 9.5F);
+            btnFixPerm.Click += delegate { OnFixPermissionsClick(); };
+            p2.Controls.Add(btnFixPerm);
+
             lblRestoreHint = new Label();
-            lblRestoreHint.Text = "恢复前会自动关闭目标浏览器，并先把当前扩展数据备份到 pre-restore 目录";
-            lblRestoreHint.AutoSize = true;
-            lblRestoreHint.Location = new Point(184, 208);
+            lblRestoreHint.Text = "恢复前会自动关闭浏览器并创建保险备份；权限被重置时可用「仅修复扩展权限」";
+            lblRestoreHint.AutoSize = false;
+            lblRestoreHint.AutoEllipsis = true;
+            lblRestoreHint.Location = new Point(338, 202);
+            lblRestoreHint.Size = new Size(390, 32);
             lblRestoreHint.ForeColor = ColMuted;
             lblRestoreHint.Font = new Font("Microsoft YaHei UI", 8.5F);
             p2.Controls.Add(lblRestoreHint);
@@ -1047,6 +1137,7 @@ namespace BrowserExtBackup
                 lblStatus.Text = "未检测到可用的浏览器";
                 btnBackup.Enabled = false;
                 btnRestore.Enabled = false;
+                btnFixPerm.Enabled = false;
             }
         }
 
@@ -1106,6 +1197,7 @@ namespace BrowserExtBackup
             if (!busy) cloudLoginWaiting = false;
             btnBackup.Enabled = !busy && browsers.Count > 0;
             btnRestore.Enabled = !busy && browsers.Count > 0;
+            btnFixPerm.Enabled = !busy && browsers.Count > 0;
             btnBrowse.Enabled = !busy;
             cboBrowser.Enabled = !busy && browsers.Count > 0;
             clbProfiles.Enabled = !busy;
@@ -1378,6 +1470,7 @@ namespace BrowserExtBackup
             opt.TargetUserDataDir = tb.UserDataDir;
             opt.TargetProfile = targetProfile;
             opt.RestoreRegistration = full;
+            opt.BrowserExePath = tb.ExePath ?? "";
             StartRestore(opt, tb.DisplayName, full);
         }
 
@@ -1430,6 +1523,8 @@ namespace BrowserExtBackup
             sb.AppendLine("扩展程序：已恢复 " + res.ExtensionsCopied + " 个");
             sb.AppendLine("扩展数据：已恢复 " + res.StorageIds + " 个扩展的存储、" + res.DataGroups + " 组数据目录");
             sb.AppendLine("注册信息：" + regText);
+            if (full && res.RegistrationRestored)
+                sb.AppendLine("扩展权限：" + (res.PermissionsReforged ? "已自动修复（" + res.PermissionDetail + "）" : "未能自动修复（" + res.PermissionDetail + "）"));
             sb.AppendLine("保险备份：" + safetyText);
             if (res.Warnings.Count > 0) sb.AppendLine("警告：" + res.Warnings.Count + " 条（见日志）");
             sb.AppendLine();
@@ -1445,6 +1540,135 @@ namespace BrowserExtBackup
 
             MessageBox.Show(this, sb.ToString(), "恢复完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
             if (!string.IsNullOrEmpty(res.SafetyZip)) lblBackupHint.Text = "最近一次保险备份：" + res.SafetyZip;
+        }
+
+        private bool CloseBrowserForWrite(BrowserInfo tb)
+        {
+            if (!Core.IsProcessRunning(tb.ProcessName)) return true;
+            DialogResult r = MessageBox.Show(this,
+                "检测到 " + tb.DisplayName + " 正在运行，操作前必须先关闭浏览器。\n\n是否现在自动关闭 " + tb.DisplayName + "？",
+                "需要关闭浏览器", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            if (r != DialogResult.Yes) return false;
+            lblStatus.Text = "正在关闭 " + tb.DisplayName + "…";
+            this.Cursor = Cursors.WaitCursor;
+            Application.DoEvents();
+            int remain = Core.CloseProcessesGracefully(tb.ProcessName, 12000);
+            this.Cursor = Cursors.Default;
+            if (remain > 0)
+            {
+                r = MessageBox.Show(this,
+                    "还有 " + remain + " 个 " + tb.DisplayName + " 后台进程没有退出。\n\n是否强制结束？（强制结束可能导致浏览器里未保存的表单丢失）",
+                    "仍有进程在运行", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+                if (r != DialogResult.Yes) return false;
+                Core.KillProcesses(tb.ProcessName);
+                if (Core.IsProcessRunning(tb.ProcessName))
+                {
+                    MessageBox.Show(this, "浏览器仍在运行，请手动完全退出后重试。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private void OnFixPermissionsClick()
+        {
+            if (working) return;
+            if (loadedInfo == null || string.IsNullOrEmpty(txtZip.Text) || !File.Exists(txtZip.Text))
+            {
+                MessageBox.Show(this, "请先选择一个有效的备份文件（.zip）。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            BrowserInfo tb = cboTargetBrowser.SelectedItem as BrowserInfo;
+            if (tb == null) { MessageBox.Show(this, "未检测到目标浏览器。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+            string targetProfile = (cboTargetProfile.Text ?? "").Trim();
+            if (targetProfile.Length == 0) { MessageBox.Show(this, "请填写目标配置名称（例如 Default）。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+            if (targetProfile.IndexOfAny(new char[] { '\\', '/', ':', '*', '?', '"', '<', '>', '|' }) >= 0 || targetProfile.Contains(".."))
+            {
+                MessageBox.Show(this, "目标配置名称包含非法字符。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            string sourceProfile = cboSourceProfile.SelectedItem as string;
+            if (string.IsNullOrEmpty(sourceProfile)) sourceProfile = zipProfiles.Count > 0 ? zipProfiles[0] : "Default";
+            bool hasRegForSource = false;
+            try { hasRegForSource = Core.ZipHasRegistration(txtZip.Text, sourceProfile); } catch { }
+            if (!hasRegForSource)
+            {
+                MessageBox.Show(this, "这个备份里没有注册信息（Secure Preferences），无法从中恢复扩展权限。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            string confirm = string.Format(
+                "即将从备份「{0}」中读取每个扩展的权限设置（如允许运行用户脚本、站点访问、文件访问、无痕模式等），写回到：\n\n浏览器：{1}\n目标配置：{2}\n\n只修复扩展权限，不会覆盖扩展数据、书签和浏览记录；修改前会自动保存原有校验文件。\n\n确定继续吗？",
+                sourceProfile, tb.DisplayName, targetProfile);
+            if (MessageBox.Show(this, confirm, "仅修复扩展权限", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            if (!CloseBrowserForWrite(tb)) return;
+
+            RestoreOptions opt = new RestoreOptions();
+            opt.ZipPath = txtZip.Text;
+            opt.SourceProfile = sourceProfile;
+            opt.TargetUserDataDir = tb.UserDataDir;
+            opt.TargetProfile = targetProfile;
+            opt.BrowserExePath = tb.ExePath ?? "";
+            StartFixPermissions(opt, tb.DisplayName);
+        }
+
+        private void StartFixPermissions(RestoreOptions opt, string browserName)
+        {
+            SetWorking(true, "正在修复扩展权限…");
+            Log(string.Format("开始仅修复扩展权限：备份源配置 {0} → {1}\\{2}", opt.SourceProfile, browserName, opt.TargetProfile));
+            opt.Progress = delegate(string msg, int pct)
+            {
+                try
+                {
+                    if (this.IsDisposed) return;
+                    this.BeginInvoke(new Action(delegate()
+                    {
+                        if (working)
+                        {
+                            if (msg != null) lblStatus.Text = msg;
+                            if (pct >= 0 && pct <= 100) progressBar.Value = pct;
+                        }
+                    }));
+                }
+                catch { }
+            };
+            Thread t = new Thread(delegate()
+            {
+                try
+                {
+                    PermissionRepairResult res = Core.RepairPermissions(opt);
+                    try { this.BeginInvoke(new Action(delegate() { OnFixPermissionsDone(res, browserName); })); } catch { }
+                }
+                catch (Exception ex)
+                {
+                    try { this.BeginInvoke(new Action(delegate() { OnWorkError("修复扩展权限失败", ex); })); } catch { }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void OnFixPermissionsDone(PermissionRepairResult res, string browserName)
+        {
+            SetWorking(false, "扩展权限修复完成");
+            progressBar.Value = 100;
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("扩展权限修复完成！");
+            sb.AppendLine();
+            sb.AppendLine("已更新权限的扩展：" + res.ExtensionsUpdated + " 个");
+            sb.AppendLine("权限签名：" + (res.PermissionsReforged ? "已重新计算（" + res.PermissionDetail + "）" : "重新计算失败（" + res.PermissionDetail + "）"));
+            if (!string.IsNullOrEmpty(res.SafetyBackup)) sb.AppendLine("原配置备份：" + res.SafetyBackup);
+            if (res.Warnings.Count > 0) sb.AppendLine("警告：" + res.Warnings.Count + " 条（见日志）");
+            sb.AppendLine();
+            if (res.PermissionsReforged)
+                sb.AppendLine("请重新打开 " + browserName + "，到扩展管理页确认权限已恢复；如果刚打开浏览器，等待几秒让扩展重新加载即可。");
+            else
+                sb.AppendLine("请重新打开 " + browserName + "，并在扩展管理页手动开启需要的权限。");
+            Log("扩展权限修复完成：更新 " + res.ExtensionsUpdated + " 个扩展，" + (res.PermissionsReforged ? "签名已重算" : "签名重算失败"));
+            Log("  " + res.PermissionDetail);
+            if (!string.IsNullOrEmpty(res.SafetyBackup)) Log("  原配置备份：" + res.SafetyBackup);
+            foreach (string w in res.Warnings.Take(30)) Log("  警告：" + w);
+            MessageBox.Show(this, sb.ToString(), "修复完成", MessageBoxButtons.OK, res.PermissionsReforged ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
         }
 
         // ------------------------- Google Drive 云备份 -------------------------

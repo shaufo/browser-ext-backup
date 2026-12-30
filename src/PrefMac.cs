@@ -1,0 +1,871 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+
+namespace BrowserExtBackup
+{
+    /// <summary>
+    /// 处理 Chrome / Edge 的 Secure Preferences 完整性校验（legacy HMAC）。
+    /// 换电脑恢复后 Windows 用户 SID 变化，原有 MAC 会失效，浏览器会把扩展权限重置为默认值。
+    /// 这里在目标电脑按新的 SID 重算 MAC，并移除新版的 *_encrypted_hash，让浏览器自动回退到 legacy MAC 校验。
+    /// </summary>
+    public class MacValidationSample
+    {
+        public string Path;
+        public string JsonValue;
+        public string Mac;
+    }
+
+    internal enum JKind { Null, Bool, Number, String, Array, Object }
+
+    internal class JProp
+    {
+        public string Key;
+        public JNode Value;
+        public JProp(string k, JNode v) { Key = k; Value = v; }
+    }
+
+    internal class JNode
+    {
+        public JKind Kind;
+        public string Str;
+        public bool BoolVal;
+        public List<JNode> Items;
+        public List<JProp> Props;
+
+        public static JNode Null() { JNode n = new JNode(); n.Kind = JKind.Null; return n; }
+        public static JNode Bool(bool b) { JNode n = new JNode(); n.Kind = JKind.Bool; n.BoolVal = b; return n; }
+        public static JNode Number(string raw) { JNode n = new JNode(); n.Kind = JKind.Number; n.Str = raw; return n; }
+        public static JNode String(string s) { JNode n = new JNode(); n.Kind = JKind.String; n.Str = s; return n; }
+        public static JNode Array() { JNode n = new JNode(); n.Kind = JKind.Array; n.Items = new List<JNode>(); return n; }
+        public static JNode Object() { JNode n = new JNode(); n.Kind = JKind.Object; n.Props = new List<JProp>(); return n; }
+
+        public JNode Clone()
+        {
+            JNode c = new JNode();
+            c.Kind = Kind;
+            c.Str = Str;
+            c.BoolVal = BoolVal;
+            if (Kind == JKind.Array)
+            {
+                c.Items = new List<JNode>();
+                foreach (JNode it in Items) c.Items.Add(it.Clone());
+            }
+            else if (Kind == JKind.Object)
+            {
+                c.Props = new List<JProp>();
+                foreach (JProp p in Props) c.Props.Add(new JProp(p.Key, p.Value.Clone()));
+            }
+            return c;
+        }
+
+        public JNode GetProp(string key)
+        {
+            if (Kind != JKind.Object) return null;
+            foreach (JProp p in Props) if (p.Key == key) return p.Value;
+            return null;
+        }
+
+        public void SetProp(string key, JNode value)
+        {
+            if (Kind != JKind.Object) return;
+            foreach (JProp p in Props)
+            {
+                if (p.Key == key) { p.Value = value; return; }
+            }
+            Props.Add(new JProp(key, value));
+        }
+
+        public bool RemoveProp(string key)
+        {
+            if (Kind != JKind.Object) return false;
+            for (int i = 0; i < Props.Count; i++)
+            {
+                if (Props[i].Key == key) { Props.RemoveAt(i); return true; }
+            }
+            return false;
+        }
+    }
+
+    internal static class MiniJson
+    {
+        public static JNode Parse(string text)
+        {
+            if (text == null) throw new Exception("JSON 内容为空");
+            int i = 0;
+            if (text.Length > 0 && text[0] == '\uFEFF') i = 1;
+            SkipWs(text, ref i);
+            JNode n = ParseValue(text, ref i);
+            SkipWs(text, ref i);
+            if (i != text.Length) throw new Exception("JSON 末尾存在多余内容");
+            return n;
+        }
+
+        private static void SkipWs(string s, ref int i)
+        {
+            while (i < s.Length)
+            {
+                char c = s[i];
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') i++;
+                else break;
+            }
+        }
+
+        private static JNode ParseValue(string s, ref int i)
+        {
+            if (i >= s.Length) throw new Exception("JSON 意外结束");
+            char c = s[i];
+            if (c == '{') return ParseObject(s, ref i);
+            if (c == '[') return ParseArray(s, ref i);
+            if (c == '"') return JNode.String(ParseString(s, ref i));
+            if (c == 't' && Match(s, i, "true")) { i += 4; return JNode.Bool(true); }
+            if (c == 'f' && Match(s, i, "false")) { i += 5; return JNode.Bool(false); }
+            if (c == 'n' && Match(s, i, "null")) { i += 4; return JNode.Null(); }
+            if (c == '-' || (c >= '0' && c <= '9')) return ParseNumber(s, ref i);
+            throw new Exception("JSON 非法字符位置 " + i);
+        }
+
+        private static bool Match(string s, int i, string lit)
+        {
+            if (i + lit.Length > s.Length) return false;
+            return string.CompareOrdinal(s, i, lit, 0, lit.Length) == 0;
+        }
+
+        private static JNode ParseObject(string s, ref int i)
+        {
+            JNode obj = JNode.Object();
+            i++; // {
+            SkipWs(s, ref i);
+            if (i < s.Length && s[i] == '}') { i++; return obj; }
+            while (true)
+            {
+                SkipWs(s, ref i);
+                if (i >= s.Length || s[i] != '"') throw new Exception("JSON 对象缺少键");
+                string key = ParseString(s, ref i);
+                SkipWs(s, ref i);
+                if (i >= s.Length || s[i] != ':') throw new Exception("JSON 对象缺少冒号");
+                i++;
+                SkipWs(s, ref i);
+                JNode val = ParseValue(s, ref i);
+                obj.SetProp(key, val);
+                SkipWs(s, ref i);
+                if (i >= s.Length) throw new Exception("JSON 对象未结束");
+                if (s[i] == ',') { i++; continue; }
+                if (s[i] == '}') { i++; break; }
+                throw new Exception("JSON 对象非法分隔符");
+            }
+            return obj;
+        }
+
+        private static JNode ParseArray(string s, ref int i)
+        {
+            JNode arr = JNode.Array();
+            i++; // [
+            SkipWs(s, ref i);
+            if (i < s.Length && s[i] == ']') { i++; return arr; }
+            while (true)
+            {
+                SkipWs(s, ref i);
+                arr.Items.Add(ParseValue(s, ref i));
+                SkipWs(s, ref i);
+                if (i >= s.Length) throw new Exception("JSON 数组未结束");
+                if (s[i] == ',') { i++; continue; }
+                if (s[i] == ']') { i++; break; }
+                throw new Exception("JSON 数组非法分隔符");
+            }
+            return arr;
+        }
+
+        private static string ParseString(string s, ref int i)
+        {
+            StringBuilder sb = new StringBuilder();
+            i++; // opening quote
+            while (i < s.Length)
+            {
+                char c = s[i++];
+                if (c == '"') return sb.ToString();
+                if (c != '\\') { sb.Append(c); continue; }
+                if (i >= s.Length) break;
+                char e = s[i++];
+                switch (e)
+                {
+                    case '"': sb.Append('"'); break;
+                    case '\\': sb.Append('\\'); break;
+                    case '/': sb.Append('/'); break;
+                    case 'b': sb.Append('\b'); break;
+                    case 'f': sb.Append('\f'); break;
+                    case 'n': sb.Append('\n'); break;
+                    case 'r': sb.Append('\r'); break;
+                    case 't': sb.Append('\t'); break;
+                    case 'u':
+                        if (i + 4 > s.Length) throw new Exception("JSON Unicode 转义不完整");
+                        string hex = s.Substring(i, 4);
+                        i += 4;
+                        sb.Append((char)Convert.ToInt32(hex, 16));
+                        break;
+                    default: throw new Exception("JSON 非法转义字符");
+                }
+            }
+            throw new Exception("JSON 字符串未结束");
+        }
+
+        private static JNode ParseNumber(string s, ref int i)
+        {
+            int start = i;
+            if (s[i] == '-') i++;
+            while (i < s.Length && s[i] >= '0' && s[i] <= '9') i++;
+            if (i < s.Length && s[i] == '.')
+            {
+                i++;
+                while (i < s.Length && s[i] >= '0' && s[i] <= '9') i++;
+            }
+            if (i < s.Length && (s[i] == 'e' || s[i] == 'E'))
+            {
+                i++;
+                if (i < s.Length && (s[i] == '+' || s[i] == '-')) i++;
+                while (i < s.Length && s[i] >= '0' && s[i] <= '9') i++;
+            }
+            return JNode.Number(s.Substring(start, i - start));
+        }
+
+        public static string Serialize(JNode n, bool cleanEmpty)
+        {
+            StringBuilder sb = new StringBuilder();
+            WriteNode(sb, n, cleanEmpty);
+            // 与 Chrome 的 base::JSONWriter 行为保持一致：仅转义 '<'，不转义 '>'
+            return sb.ToString().Replace("<", "\\u003C");
+        }
+
+        private static bool IsEmptyContainerAfterClean(JNode n, bool cleanEmpty)
+        {
+            if (!cleanEmpty) return false;
+            return (n.Kind == JKind.Object && n.Props.Count == 0) || (n.Kind == JKind.Array && n.Items.Count == 0);
+        }
+
+        private static bool ShouldDrop(JNode n, bool cleanEmpty)
+        {
+            if (!cleanEmpty) return false;
+            return n.Kind == JKind.Null || IsEmptyContainerAfterClean(n, cleanEmpty);
+        }
+
+        private static void WriteNode(StringBuilder sb, JNode n, bool cleanEmpty)
+        {
+            switch (n.Kind)
+            {
+                case JKind.Null: sb.Append("null"); break;
+                case JKind.Bool: sb.Append(n.BoolVal ? "true" : "false"); break;
+                case JKind.Number: sb.Append(n.Str); break;
+                case JKind.String: WriteString(sb, n.Str); break;
+                case JKind.Array:
+                    sb.Append('[');
+                    bool firstA = true;
+                    foreach (JNode it in n.Items)
+                    {
+                        // cleanEmpty 下递归判断子节点是否为空
+                        if (cleanEmpty)
+                        {
+                            if (it.Kind == JKind.Null) continue;
+                            JNode tmp = CleanClone(it);
+                            if (IsEmptyContainerAfterClean(tmp, true)) continue;
+                            if (!firstA) sb.Append(',');
+                            firstA = false;
+                            WriteNode(sb, it, true);
+                        }
+                        else
+                        {
+                            if (!firstA) sb.Append(',');
+                            firstA = false;
+                            WriteNode(sb, it, false);
+                        }
+                    }
+                    sb.Append(']');
+                    break;
+                case JKind.Object:
+                    sb.Append('{');
+                    bool firstO = true;
+                    foreach (JProp p in n.Props)
+                    {
+                        if (cleanEmpty)
+                        {
+                            if (p.Value.Kind == JKind.Null) continue;
+                            JNode tmp = CleanClone(p.Value);
+                            if (IsEmptyContainerAfterClean(tmp, true)) continue;
+                            if (!firstO) sb.Append(',');
+                            firstO = false;
+                            WriteString(sb, p.Key);
+                            sb.Append(':');
+                            WriteNode(sb, p.Value, true);
+                        }
+                        else
+                        {
+                            if (!firstO) sb.Append(',');
+                            firstO = false;
+                            WriteString(sb, p.Key);
+                            sb.Append(':');
+                            WriteNode(sb, p.Value, false);
+                        }
+                    }
+                    sb.Append('}');
+                    break;
+            }
+        }
+
+        public static JNode CleanClone(JNode n)
+        {
+            if (n.Kind == JKind.Object)
+            {
+                JNode o = JNode.Object();
+                foreach (JProp p in n.Props)
+                {
+                    if (p.Value.Kind == JKind.Null) continue;
+                    JNode cv = CleanClone(p.Value);
+                    if (IsEmptyContainerAfterClean(cv, true)) continue;
+                    o.Props.Add(new JProp(p.Key, cv));
+                }
+                return o;
+            }
+            if (n.Kind == JKind.Array)
+            {
+                JNode a = JNode.Array();
+                foreach (JNode it in n.Items)
+                {
+                    if (it.Kind == JKind.Null) continue;
+                    JNode cv = CleanClone(it);
+                    if (IsEmptyContainerAfterClean(cv, true)) continue;
+                    a.Items.Add(cv);
+                }
+                return a;
+            }
+            return n.Clone();
+        }
+
+        private static void WriteString(StringBuilder sb, string s)
+        {
+            sb.Append('"');
+            foreach (char c in s)
+            {
+                switch (c)
+                {
+                    case '"': sb.Append("\\\""); break;
+                    case '\\': sb.Append("\\\\"); break;
+                    case '\b': sb.Append("\\b"); break;
+                    case '\f': sb.Append("\\f"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < 0x20)
+                        {
+                            sb.Append("\\u");
+                            sb.Append(((int)c).ToString("x4"));
+                        }
+                        else sb.Append(c);
+                        break;
+                }
+            }
+            sb.Append('"');
+        }
+    }
+
+    public static class ChromePrefIntegrity
+    {
+        // Chrome resources.pak 中固定的 64 字节 HMAC seed（resource id 146）
+        private static readonly byte[] KnownChromeSeed = HexToBytes(
+            "e748f336d85ea5f9dcdf25d8f347a65b4cdf667600f02df6724a2af18a212d2" +
+            "6b788a25086910cf3a90313696871f3dc05823730c91df8ba5c4fd9c884b505a8");
+
+        private static readonly string[] PermissionFields = new string[]
+        {
+            "active_permissions",
+            "granted_permissions",
+            "withholding_permissions",
+            "user_scripts_enabled",
+            "allowlist",
+            "newAllowFileAccess",
+            "allowFileAccess",
+            "incognito",
+            "runtime_granted_permissions",
+            "persistent_script_url_patterns",
+            "user_scripts_worlds",
+            "content_settings",
+            "incognito_content_settings"
+        };
+
+        private class MacEntry
+        {
+            public string Path;
+            public string Mac;
+        }
+
+        private static byte[] HexToBytes(string hex)
+        {
+            byte[] b = new byte[hex.Length / 2];
+            for (int i = 0; i < b.Length; i++)
+                b[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+            return b;
+        }
+
+        private static string ToHex(byte[] bytes)
+        {
+            StringBuilder sb = new StringBuilder(bytes.Length * 2);
+            foreach (byte b in bytes) sb.Append(b.ToString("X2"));
+            return sb.ToString();
+        }
+
+        private static string Utf8NoBom(string path)
+        {
+            return File.ReadAllText(path, new UTF8Encoding(false));
+        }
+
+        private static void WriteUtf8NoBom(string path, string text)
+        {
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(path, text, new UTF8Encoding(false));
+        }
+
+        public static string GetSidWithoutRid()
+        {
+            WindowsIdentity wi = WindowsIdentity.GetCurrent();
+            if (wi == null || wi.User == null) throw new Exception("无法获取当前 Windows 用户 SID");
+            string sid = wi.User.Value;
+            int idx = sid.LastIndexOf('-');
+            if (idx > 0) return sid.Substring(0, idx);
+            return sid;
+        }
+
+        private static string HmacHex(byte[] seed, string message)
+        {
+            using (HMACSHA256 h = new HMACSHA256(seed))
+            {
+                byte[] hash = h.ComputeHash(Encoding.UTF8.GetBytes(message));
+                return ToHex(hash);
+            }
+        }
+
+        private static string CanonicalValue(JNode value)
+        {
+            JNode clean = MiniJson.CleanClone(value);
+            return MiniJson.Serialize(clean, false);
+        }
+
+        private static bool TryGetPath(JNode root, string path, out JNode value)
+        {
+            value = root;
+            if (root == null || root.Kind != JKind.Object) { value = null; return false; }
+            string[] parts = path.Split('.');
+            JNode cur = root;
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (cur == null || cur.Kind != JKind.Object) { value = null; return false; }
+                JNode next = cur.GetProp(parts[i]);
+                if (next == null) { value = null; return false; }
+                cur = next;
+            }
+            value = cur;
+            return true;
+        }
+
+        private static bool IsEncryptedHashKey(string key)
+        {
+            return key != null && key.EndsWith("_encrypted_hash", StringComparison.Ordinal);
+        }
+
+        private static void FlattenMacs(JNode node, string prefix, List<MacEntry> entries)
+        {
+            if (node == null || node.Kind != JKind.Object) return;
+            foreach (JProp p in node.Props)
+            {
+                if (IsEncryptedHashKey(p.Key)) continue;
+                string path = prefix.Length == 0 ? p.Key : prefix + "." + p.Key;
+                if (p.Value.Kind == JKind.String)
+                {
+                    MacEntry e = new MacEntry();
+                    e.Path = path;
+                    e.Mac = p.Value.Str;
+                    entries.Add(e);
+                }
+                else if (p.Value.Kind == JKind.Object)
+                {
+                    FlattenMacs(p.Value, path, entries);
+                }
+            }
+        }
+
+        private static JNode BuildMacTree(List<MacEntry> entries)
+        {
+            JNode root = JNode.Object();
+            foreach (MacEntry e in entries)
+            {
+                string[] parts = e.Path.Split('.');
+                JNode cur = root;
+                bool ok = true;
+                for (int i = 0; i < parts.Length - 1; i++)
+                {
+                    JNode child = cur.GetProp(parts[i]);
+                    if (child == null)
+                    {
+                        child = JNode.Object();
+                        cur.SetProp(parts[i], child);
+                    }
+                    else if (child.Kind != JKind.Object)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    cur = child;
+                }
+                if (!ok) continue;
+                cur.SetProp(parts[parts.Length - 1], JNode.String(e.Mac));
+            }
+            return root;
+        }
+
+        private static JNode LoadJsonFile(string path, bool required)
+        {
+            if (!File.Exists(path))
+            {
+                if (required) throw new Exception("找不到文件：" + path);
+                return JNode.Object();
+            }
+            return MiniJson.Parse(Utf8NoBom(path));
+        }
+
+        public static List<MacValidationSample> CaptureValidationSamples(string profileDir)
+        {
+            List<MacValidationSample> samples = new List<MacValidationSample>();
+            try
+            {
+                string spfPath = Path.Combine(profileDir, "Secure Preferences");
+                string prefsPath = Path.Combine(profileDir, "Preferences");
+                if (!File.Exists(spfPath)) return samples;
+                JNode spf = LoadJsonFile(spfPath, true);
+                JNode prefs = LoadJsonFile(prefsPath, false);
+                JNode prot = spf.GetProp("protection");
+                if (prot == null) return samples;
+                JNode macs = prot.GetProp("macs");
+                if (macs == null) return samples;
+                List<MacEntry> entries = new List<MacEntry>();
+                FlattenMacs(macs, "", entries);
+                string sid = GetSidWithoutRid();
+                foreach (MacEntry e in entries)
+                {
+                    if (samples.Count >= 5) break;
+                    if (e.Mac == null || e.Mac.Length != 64) continue;
+                    JNode val;
+                    if (!TryGetPath(spf, e.Path, out val))
+                    {
+                        if (!TryGetPath(prefs, e.Path, out val)) continue;
+                    }
+                    MacValidationSample s = new MacValidationSample();
+                    s.Path = e.Path;
+                    s.JsonValue = CanonicalValue(val);
+                    s.Mac = e.Mac;
+                    samples.Add(s);
+                }
+            }
+            catch { }
+            return samples;
+        }
+
+        private static string FindResourcesPak(string exePath)
+        {
+            if (string.IsNullOrEmpty(exePath)) return null;
+            string dir = Path.GetDirectoryName(exePath);
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return null;
+            string direct = Path.Combine(dir, "resources.pak");
+            if (File.Exists(direct)) return direct;
+            try
+            {
+                string[] subs = Directory.GetDirectories(dir);
+                Array.Sort(subs, delegate(string a, string b) { return string.CompareOrdinal(b, a); });
+                foreach (string sub in subs)
+                {
+                    string p = Path.Combine(sub, "resources.pak");
+                    if (File.Exists(p)) return p;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static void AddUniqueCandidate(List<byte[]> list, HashSet<string> seen, byte[] buf, int off)
+        {
+            if (buf == null || off < 0 || off + 64 > buf.Length) return;
+            byte[] c = new byte[64];
+            Buffer.BlockCopy(buf, off, c, 0, 64);
+            string key = ToHex(c);
+            if (!seen.Contains(key))
+            {
+                seen.Add(key);
+                list.Add(c);
+            }
+        }
+
+        private static void ParsePakLayout(byte[] data, int headerSize, int entrySize, bool count32, int dataStartOffset, List<byte[]> candidates, HashSet<string> seen)
+        {
+            try
+            {
+                if (data == null || data.Length < headerSize + entrySize) return;
+                int count;
+                if (count32) count = (int)BitConverter.ToUInt32(data, dataStartOffset);
+                else count = (int)BitConverter.ToUInt16(data, dataStartOffset);
+                if (count <= 0 || count > 200000) return;
+                int entriesStart = headerSize;
+                long tableEnd = (long)entriesStart + (long)(count + 1) * entrySize;
+                if (tableEnd > data.Length) return;
+                int prevOffset = -1;
+                long prevId;
+                for (int i = 0; i <= count; i++)
+                {
+                    int pos = entriesStart + i * entrySize;
+                    int id;
+                    int off;
+                    if (entrySize == 6)
+                    {
+                        id = BitConverter.ToUInt16(data, pos);
+                        off = (int)BitConverter.ToUInt32(data, pos + 2);
+                    }
+                    else
+                    {
+                        id = (int)BitConverter.ToUInt32(data, pos);
+                        off = (int)BitConverter.ToUInt32(data, pos + 4);
+                    }
+                    if (i > 0)
+                    {
+                        if (off < prevOffset || off > data.Length) return;
+                        if (off - prevOffset == 64 && prevOffset >= tableEnd)
+                        {
+                            AddUniqueCandidate(candidates, seen, data, prevOffset);
+                        }
+                    }
+                    prevId = id;
+                    prevOffset = off;
+                }
+            }
+            catch { }
+        }
+
+        private static List<byte[]> GetSeedCandidates(string exePath)
+        {
+            List<byte[]> list = new List<byte[]>();
+            HashSet<string> seen = new HashSet<string>();
+            list.Add(KnownChromeSeed);
+            seen.Add(ToHex(KnownChromeSeed));
+            string pak = FindResourcesPak(exePath);
+            if (pak == null) return list;
+            try
+            {
+                byte[] data = File.ReadAllBytes(pak);
+                if (data.Length < 16) return list;
+                // Chrome 标准格式：12 字节头 + 6 字节条目（u16 id + u32 offset）
+                ParsePakLayout(data, 12, 6, false, 8, list, seen);
+                // Edge 当前版本格式：16 字节头 + 8 字节条目（u32 id + u32 offset）
+                ParsePakLayout(data, 16, 8, true, 8, list, seen);
+            }
+            catch { }
+            return list;
+        }
+
+        private static byte[] SelectSeed(string exePath, List<MacValidationSample> samples, out string detail)
+        {
+            List<byte[]> candidates = GetSeedCandidates(exePath);
+            bool hasSamples = samples != null && samples.Count > 0;
+            if (hasSamples)
+            {
+                foreach (byte[] cand in candidates)
+                {
+                    bool ok = true;
+                    foreach (MacValidationSample s in samples)
+                    {
+                        string mac = HmacHex(cand, GetSidWithoutRid() + s.Path + s.JsonValue);
+                        if (!string.Equals(mac, s.Mac, StringComparison.OrdinalIgnoreCase))
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok)
+                    {
+                        detail = (cand == KnownChromeSeed ? "Chrome 内置种子" : "浏览器 resources.pak 种子") + "（已通过本机校验）";
+                        return cand;
+                    }
+                }
+                // 校验样本也可能来自之前已经失效的配置；Chrome 仍优先使用已知种子重算
+                string exeName = string.IsNullOrEmpty(exePath) ? "" : Path.GetFileName(exePath).ToLowerInvariant();
+                if (exeName.Contains("chrome"))
+                {
+                    detail = "Chrome 内置种子（未通过旧配置校验，仍按 Chrome 种子重算）";
+                    return KnownChromeSeed;
+                }
+                detail = "无法验证浏览器签名种子（校验样本不匹配）";
+                return null;
+            }
+            detail = "Chrome 内置种子（无本机校验样本）";
+            return KnownChromeSeed;
+        }
+
+        /// <summary>
+        /// 重算指定配置目录中 Secure Preferences 的全部 MAC / super_mac，并移除加密哈希。
+        /// </summary>
+        public static bool ReforgeProfile(string profileDir, string exePath, List<MacValidationSample> samples, out string detail)
+        {
+            detail = "";
+            try
+            {
+                string spfPath = Path.Combine(profileDir, "Secure Preferences");
+                string prefsPath = Path.Combine(profileDir, "Preferences");
+                if (!File.Exists(spfPath))
+                {
+                    detail = "未找到 Secure Preferences，跳过权限校验重算";
+                    return false;
+                }
+                JNode spf = LoadJsonFile(spfPath, true);
+                JNode prefs = LoadJsonFile(prefsPath, false);
+                JNode prot = spf.GetProp("protection");
+                if (prot == null || prot.Kind != JKind.Object)
+                {
+                    detail = "Secure Preferences 中没有 protection 节点，跳过重算";
+                    return false;
+                }
+                JNode oldMacs = prot.GetProp("macs");
+                if (oldMacs == null || oldMacs.Kind != JKind.Object)
+                {
+                    detail = "Secure Preferences 中没有 protection.macs，跳过重算";
+                    return false;
+                }
+
+                string sid = GetSidWithoutRid();
+                string seedDetail;
+                byte[] seed = SelectSeed(exePath, samples, out seedDetail);
+                if (seed == null)
+                {
+                    detail = seedDetail;
+                    return false;
+                }
+
+                // 移除新版本的加密哈希字段（Chrome 会自动回退到 legacy MAC 校验并重新生成）
+                for (int i = prot.Props.Count - 1; i >= 0; i--)
+                {
+                    string k = prot.Props[i].Key;
+                    if (k != "macs" && IsEncryptedHashKey(k)) prot.Props.RemoveAt(i);
+                }
+
+                List<MacEntry> oldEntries = new List<MacEntry>();
+                FlattenMacs(oldMacs, "", oldEntries);
+                List<MacEntry> newEntries = new List<MacEntry>();
+                int missing = 0;
+                foreach (MacEntry e in oldEntries)
+                {
+                    JNode val;
+                    if (!TryGetPath(spf, e.Path, out val))
+                    {
+                        if (!TryGetPath(prefs, e.Path, out val))
+                        {
+                            missing++;
+                            continue;
+                        }
+                    }
+                    // 根值为对象时需要按 Chrome 规则清洗空对象/空数组/null
+                    string json = CanonicalValue(val);
+                    string mac = HmacHex(seed, sid + e.Path + json);
+                    MacEntry ne = new MacEntry();
+                    ne.Path = e.Path;
+                    ne.Mac = mac;
+                    newEntries.Add(ne);
+                }
+
+                JNode newMacs = BuildMacTree(newEntries);
+                prot.SetProp("macs", newMacs);
+                string superMac = HmacHex(seed, sid + MiniJson.Serialize(newMacs, false));
+                prot.SetProp("super_mac", JNode.String(superMac));
+
+                WriteUtf8NoBom(spfPath, MiniJson.Serialize(spf, false));
+                detail = seedDetail + "，已重算 " + newEntries.Count + " 项校验值" + (missing > 0 ? "，移除 " + missing + " 项失效条目" : "");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                detail = "重算 Secure Preferences 失败：" + ex.Message;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 从备份的 Secure Preferences 中读取每个扩展的权限字段，写回目标配置并重算校验。
+        /// 用于已经恢复过但权限被浏览器重置的新机，不覆盖扩展数据、书签等其它设置。
+        /// </summary>
+        public static int ApplyPermissionsFromBackup(string sourceSpfJson, string targetProfileDir, string exePath,
+            List<MacValidationSample> samples, out bool reforged, out string detail, out string safetyBackup, List<string> warnings)
+        {
+            reforged = false;
+            detail = "";
+            safetyBackup = "";
+            string spfPath = Path.Combine(targetProfileDir, "Secure Preferences");
+            if (!File.Exists(spfPath)) throw new Exception("目标配置中找不到 Secure Preferences：" + spfPath);
+            JNode srcSpf = MiniJson.Parse(sourceSpfJson);
+            JNode dstSpf = LoadJsonFile(spfPath, true);
+            JNode srcExt = srcSpf.GetProp("extensions");
+            JNode dstExt = dstSpf.GetProp("extensions");
+            JNode srcSettings = srcExt == null ? null : srcExt.GetProp("settings");
+            JNode dstSettings = dstExt == null ? null : dstExt.GetProp("settings");
+            if (srcSettings == null || srcSettings.Kind != JKind.Object)
+                throw new Exception("备份的 Secure Preferences 中没有 extensions.settings");
+            if (dstSettings == null || dstSettings.Kind != JKind.Object)
+                throw new Exception("目标配置的 Secure Preferences 中没有 extensions.settings");
+
+            int matched = 0;
+            int updated = 0;
+            foreach (JProp sp in srcSettings.Props)
+            {
+                string extId = sp.Key;
+                if (sp.Value == null || sp.Value.Kind != JKind.Object) continue;
+                JNode dstExtNode = dstSettings.GetProp(extId);
+                if (dstExtNode == null || dstExtNode.Kind != JKind.Object)
+                {
+                    warnings.Add("目标配置缺少扩展 " + extId + "，已跳过权限修复");
+                    continue;
+                }
+                matched++;
+                bool changed = false;
+                foreach (string field in PermissionFields)
+                {
+                    JNode srcField = sp.Value.GetProp(field);
+                    JNode dstField = dstExtNode.GetProp(field);
+                    if (srcField != null)
+                    {
+                        string a = MiniJson.Serialize(srcField, false);
+                        string b = dstField == null ? null : MiniJson.Serialize(dstField, false);
+                        if (a != b)
+                        {
+                            dstExtNode.SetProp(field, srcField.Clone());
+                            changed = true;
+                        }
+                    }
+                    else if (dstField != null)
+                    {
+                        // 备份里没有该字段：移除目标上的旧值，恢复默认关闭
+                        dstExtNode.RemoveProp(field);
+                        changed = true;
+                    }
+                }
+                if (changed) updated++;
+            }
+
+            // 写回目标 Secure Preferences 前先保存原始文件
+            string preDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BrowserExtBackup", "pre-restore");
+            if (!Directory.Exists(preDir)) Directory.CreateDirectory(preDir);
+            string bak = Path.Combine(preDir, "pre-repair_" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "_Secure Preferences.json");
+            try { File.Copy(spfPath, bak, true); safetyBackup = bak; } catch { }
+
+            WriteUtf8NoBom(spfPath, MiniJson.Serialize(dstSpf, false));
+            reforged = ReforgeProfile(targetProfileDir, exePath, samples, out detail);
+            if (!reforged)
+                warnings.Add("权限字段已写入，但重新签名失败：" + detail);
+            return updated;
+        }
+    }
+}

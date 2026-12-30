@@ -74,6 +74,7 @@ namespace BrowserExtBackup
         public string TargetUserDataDir;
         public string TargetProfile = "Default";
         public bool RestoreRegistration;
+        public string BrowserExePath;
         public Action<string, int> Progress;
     }
 
@@ -85,7 +86,18 @@ namespace BrowserExtBackup
         public int StorageIds;
         public bool RegistrationRestored;
         public bool RegistrationPresent;
+        public bool PermissionsReforged;
+        public string PermissionDetail = "";
         public string SafetyZip;
+        public List<string> Warnings = new List<string>();
+    }
+
+    public class PermissionRepairResult
+    {
+        public int ExtensionsUpdated;
+        public bool PermissionsReforged;
+        public string PermissionDetail = "";
+        public string SafetyBackup = "";
         public List<string> Warnings = new List<string>();
     }
 
@@ -102,7 +114,7 @@ namespace BrowserExtBackup
 
     public static class Core
     {
-        public const string AppVersion = "1.3.1";
+        public const string AppVersion = "1.4.0";
         public const string FormatName = "browser-ext-backup";
         public const char Sep = '\u0001'; // HTML 表格用不到
 
@@ -1045,6 +1057,9 @@ namespace BrowserExtBackup
                     string sReg = Path.Combine(stage, "_registration");
                     if (Directory.Exists(sReg))
                     {
+                        // 在覆盖前先记录目标机现有配置的校验样本，用来确认本机浏览器签名种子
+                        List<MacValidationSample> oldSamples = null;
+                        try { oldSamples = ChromePrefIntegrity.CaptureValidationSamples(targetProfileDir); } catch { }
                         bool any = false;
                         foreach (string f in new string[] { "Preferences", "Secure Preferences" })
                         {
@@ -1056,6 +1071,15 @@ namespace BrowserExtBackup
                             }
                         }
                         result.RegistrationRestored = any;
+                        if (any && File.Exists(Path.Combine(targetProfileDir, "Secure Preferences")))
+                        {
+                            if (opt.Progress != null) opt.Progress("正在修复扩展权限校验…", 92);
+                            string detail;
+                            bool ok = ChromePrefIntegrity.ReforgeProfile(targetProfileDir, opt.BrowserExePath, oldSamples, out detail);
+                            result.PermissionsReforged = ok;
+                            result.PermissionDetail = detail ?? "";
+                            if (!ok) result.Warnings.Add("扩展权限自动修复失败：" + detail);
+                        }
                     }
                 }
             }
@@ -1070,6 +1094,62 @@ namespace BrowserExtBackup
 
             if (opt.Progress != null) opt.Progress("恢复完成", 100);
             return result;
+        }
+
+        /// <summary>
+        /// 只从备份中重新应用扩展权限字段并重算校验，不覆盖目标机现有扩展数据。
+        /// 用于完整恢复后浏览器已重置权限、又不想重新恢复整份配置的场景。
+        /// </summary>
+        public static PermissionRepairResult RepairPermissions(RestoreOptions opt)
+        {
+            if (!File.Exists(opt.ZipPath)) throw new Exception("找不到备份文件：" + opt.ZipPath);
+            if (string.IsNullOrEmpty(opt.TargetUserDataDir)) throw new Exception("未指定目标浏览器数据目录");
+            if (string.IsNullOrEmpty(opt.TargetProfile)) opt.TargetProfile = "Default";
+            string targetProfileDir = Path.Combine(opt.TargetUserDataDir, opt.TargetProfile);
+            if (!File.Exists(Path.Combine(targetProfileDir, "Secure Preferences")))
+                throw new Exception("目标配置中找不到 Secure Preferences：" + targetProfileDir);
+
+            List<string> zipProfiles = GetZipProfiles(opt.ZipPath);
+            if (zipProfiles.Count == 0) throw new Exception("不是有效的备份文件（缺少 profiles 目录）");
+            string srcProfile = opt.SourceProfile;
+            if (string.IsNullOrEmpty(srcProfile) || !zipProfiles.Contains(srcProfile))
+                srcProfile = zipProfiles.Contains("Default") ? "Default" : zipProfiles[0];
+            if (!ZipHasRegistration(opt.ZipPath, srcProfile))
+                throw new Exception("备份中不含注册信息（Secure Preferences），无法修复扩展权限；请选择创建备份时未关闭“注册信息”的备份文件。");
+
+            if (opt.Progress != null) opt.Progress("正在读取备份中的扩展权限…", 15);
+            string sourceSpf = null;
+            string entryName = "profiles/" + srcProfile + "/_registration/Secure Preferences";
+            using (FileStream fs = new FileStream(opt.ZipPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Read))
+            {
+                foreach (ZipArchiveEntry e in zip.Entries)
+                {
+                    string n = e.FullName.Replace('\\', '/');
+                    if (string.Equals(n, entryName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        using (Stream s = e.Open())
+                        using (StreamReader sr = new StreamReader(s, new UTF8Encoding(false), true))
+                            sourceSpf = sr.ReadToEnd();
+                        break;
+                    }
+                }
+            }
+            if (sourceSpf == null) throw new Exception("备份中没有找到：" + entryName);
+
+            List<MacValidationSample> samples = ChromePrefIntegrity.CaptureValidationSamples(targetProfileDir);
+            if (opt.Progress != null) opt.Progress("正在修复扩展权限并重新签名…", 65);
+            PermissionRepairResult res = new PermissionRepairResult();
+            bool reforged;
+            string detail;
+            string safety;
+            res.ExtensionsUpdated = ChromePrefIntegrity.ApplyPermissionsFromBackup(sourceSpf, targetProfileDir, opt.BrowserExePath,
+                samples, out reforged, out detail, out safety, res.Warnings);
+            res.PermissionsReforged = reforged;
+            res.PermissionDetail = detail ?? "";
+            res.SafetyBackup = safety ?? "";
+            if (opt.Progress != null) opt.Progress("扩展权限修复完成", 100);
+            return res;
         }
     }
 }

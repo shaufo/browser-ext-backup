@@ -81,7 +81,7 @@ $argsCsc += @(
     "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll",
     "/r:System.Web.Extensions.dll", "/r:System.Security.dll"
 )
-$argsCsc += @($secretsSource, (Join-Path $src "Core.cs"), (Join-Path $src "Cloud.cs"), (Join-Path $src "Program.cs"))
+$argsCsc += @($secretsSource, (Join-Path $src "Core.cs"), (Join-Path $src "Cloud.cs"), (Join-Path $src "PrefMac.cs"), (Join-Path $src "Program.cs"))
 
 & $csc @argsCsc
 if ($LASTEXITCODE -ne 0) { throw "编译失败（csc 退出码 $LASTEXITCODE）" }
