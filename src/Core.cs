@@ -27,6 +27,7 @@ namespace BrowserExtBackup
         public string Source;      // 商店 / 解压 / 仅数据
         public bool HasData;
         public bool IsKnown;       // 商店或解压安装（"仅数据" 为 false）
+        public bool? Enabled;      // 备份时扩展的启用/禁用状态（未知为 null）
     }
 
     public class ProfileInfo
@@ -88,6 +89,8 @@ namespace BrowserExtBackup
         public bool RegistrationPresent;
         public bool PermissionsReforged;
         public string PermissionDetail = "";
+        public int ExtensionStatesRestored;
+        public string StateDetail = "";
         public string SafetyZip;
         public List<string> Warnings = new List<string>();
     }
@@ -114,7 +117,7 @@ namespace BrowserExtBackup
 
     public static class Core
     {
-        public const string AppVersion = "1.4.0";
+        public const string AppVersion = "1.5.0";
         public const string FormatName = "browser-ext-backup";
         public const char Sep = '\u0001'; // HTML 表格用不到
 
@@ -338,6 +341,13 @@ namespace BrowserExtBackup
             List<ExtensionInfo> list = new List<ExtensionInfo>();
             Dictionary<string, ExtensionInfo> map = new Dictionary<string, ExtensionInfo>(StringComparer.OrdinalIgnoreCase);
             string storageRoot = Path.Combine(profileDir, "Local Extension Settings");
+            Dictionary<string, bool> stateMap = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (ExtensionStateInfo st in ChromePrefIntegrity.ReadExtensionStates(profileDir))
+                    stateMap[st.Id] = st.Enabled;
+            }
+            catch { }
 
             // 1. 商店/常规安装（Extensions\<id>\<version>）
             string extRoot = Path.Combine(profileDir, "Extensions");
@@ -366,6 +376,7 @@ namespace BrowserExtBackup
                     }
                     if (string.IsNullOrEmpty(info.Name)) info.Name = "（未知扩展）";
                     info.HasData = Directory.Exists(Path.Combine(storageRoot, id));
+                    if (stateMap.ContainsKey(id)) info.Enabled = stateMap[id];
                     list.Add(info);
                     map[id] = info;
                 }
@@ -396,6 +407,8 @@ namespace BrowserExtBackup
                         }
                     }
                     catch { }
+                    string uid = Path.GetFileName(d);
+                    if (stateMap.ContainsKey(uid)) info.Enabled = stateMap[uid];
                     list.Add(info);
                 }
             }
@@ -417,6 +430,7 @@ namespace BrowserExtBackup
                     info.Source = "仅数据";
                     info.IsKnown = false;
                     info.HasData = true;
+                    if (stateMap.ContainsKey(id)) info.Enabled = stateMap[id];
                     list.Add(info);
                 }
             }
@@ -474,6 +488,7 @@ namespace BrowserExtBackup
             public string SourcePath;
             public string EntryName;
             public long Length;
+            public string Content;   // 非空时直接写入这段文本（用于扩展开关状态等元数据）
         }
 
         private static void CollectDir(string srcDir, string zipPrefix, List<FileEntry> files, List<string> warnings)
@@ -546,6 +561,20 @@ namespace BrowserExtBackup
                     }
                 }
             }
+            // 无论是否包含注册信息/扩展本体，都记录每个扩展当前的启用/禁用状态
+            try
+            {
+                string statesJson = ChromePrefIntegrity.BuildExtensionStatesJson(profileDir);
+                if (!string.IsNullOrEmpty(statesJson))
+                {
+                    FileEntry se = new FileEntry();
+                    se.EntryName = pfx + "extension-states.json";
+                    se.Content = statesJson;
+                    se.Length = Encoding.UTF8.GetByteCount(statesJson);
+                    files.Add(se);
+                }
+            }
+            catch (Exception ex) { warnings.Add("读取扩展开关状态失败：" + ex.Message); }
         }
 
         private static string BuildInfoJson(BrowserInfo browser, List<ProfileInfo> profiles, bool includeExt)
@@ -608,12 +637,14 @@ namespace BrowserExtBackup
             foreach (ProfileInfo p in profiles)
             {
                 sb.Append("<div class=\"card\"><h2>配置文件：" + HtmlEscape(p.Name) + "（" + p.KnownCount + " 个扩展）</h2>");
-                sb.Append("<table><tr><th>名称</th><th>版本</th><th>来源</th><th>扩展 ID</th><th>本地设置</th><th>商店页面</th></tr>");
+                sb.Append("<table><tr><th>名称</th><th>版本</th><th>状态</th><th>来源</th><th>扩展 ID</th><th>本地设置</th><th>商店页面</th></tr>");
                 foreach (ExtensionInfo e in p.Extensions)
                 {
                     if (!e.IsKnown) continue;
                     string url = "https://chromewebstore.google.com/detail/" + e.Id;
-                    sb.Append("<tr><td>" + HtmlEscape(e.Name) + "</td><td>" + HtmlEscape(e.Version) + "</td><td><span class=\"tag\">" + HtmlEscape(e.Source) + "</span></td>");
+                    string stateText = e.Enabled.HasValue ? (e.Enabled.Value ? "启用" : "禁用") : "—";
+                    string stateStyle = e.Enabled.HasValue && !e.Enabled.Value ? " style=\"color:#b91c1c;font-weight:600\"" : "";
+                    sb.Append("<tr><td>" + HtmlEscape(e.Name) + "</td><td>" + HtmlEscape(e.Version) + "</td><td" + stateStyle + ">" + stateText + "</td><td><span class=\"tag\">" + HtmlEscape(e.Source) + "</span></td>");
                     sb.Append("<td><code>" + HtmlEscape(e.Id) + "</code></td><td>" + (e.HasData ? "有" : "<span class=\"mut\">无</span>") + "</td>");
                     sb.Append("<td>" + (e.Source == "商店" ? "<a href=\"" + url + "\" target=\"_blank\">打开</a>" : "<span class=\"mut\">—</span>") + "</td></tr>");
                 }
@@ -742,11 +773,21 @@ namespace BrowserExtBackup
             {
                 entry = zip.CreateEntry(fe.EntryName, CompressionLevel.Optimal);
                 using (Stream outS = entry.Open())
-                using (FileStream inS = new FileStream(fe.SourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
-                    byte[] buf = new byte[65536];
-                    int n;
-                    while ((n = inS.Read(buf, 0, buf.Length)) > 0) outS.Write(buf, 0, n);
+                    if (fe.Content != null)
+                    {
+                        byte[] b = new UTF8Encoding(false).GetBytes(fe.Content);
+                        outS.Write(b, 0, b.Length);
+                    }
+                    else
+                    {
+                        using (FileStream inS = new FileStream(fe.SourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                        {
+                            byte[] buf = new byte[65536];
+                            int n;
+                            while ((n = inS.Read(buf, 0, buf.Length)) > 0) outS.Write(buf, 0, n);
+                        }
+                    }
                 }
             }
             catch (Exception ex)
@@ -1051,7 +1092,22 @@ namespace BrowserExtBackup
                     }
                 }
 
-                // 3.5 扩展注册信息（Preferences / Secure Preferences）
+                // 3.5 扩展注册信息（Preferences / Secure Preferences）与扩展开关状态
+                List<ExtensionStateInfo> extStates = new List<ExtensionStateInfo>();
+                try
+                {
+                    string stateJsonPath = Path.Combine(stage, "extension-states.json");
+                    if (File.Exists(stateJsonPath))
+                        extStates = ChromePrefIntegrity.ParseExtensionStatesJson(File.ReadAllText(stateJsonPath, new UTF8Encoding(false)));
+                    else
+                    {
+                        string srcSpfPath = Path.Combine(stage, "_registration", "Secure Preferences");
+                        if (File.Exists(srcSpfPath))
+                            extStates = ChromePrefIntegrity.ReadExtensionStatesFromSpfJson(File.ReadAllText(srcSpfPath, new UTF8Encoding(false)));
+                    }
+                }
+                catch (Exception ex) { result.Warnings.Add("读取备份中的扩展开关状态失败：" + ex.Message); }
+
                 if (opt.RestoreRegistration)
                 {
                     string sReg = Path.Combine(stage, "_registration");
@@ -1073,13 +1129,39 @@ namespace BrowserExtBackup
                         result.RegistrationRestored = any;
                         if (any && File.Exists(Path.Combine(targetProfileDir, "Secure Preferences")))
                         {
-                            if (opt.Progress != null) opt.Progress("正在修复扩展权限校验…", 92);
+                            if (opt.Progress != null) opt.Progress("正在恢复扩展开关状态并修复权限校验…", 92);
+                            if (extStates.Count > 0)
+                            {
+                                int matched, changed;
+                                string stateDetail;
+                                changed = ChromePrefIntegrity.ApplyExtensionStatesToProfile(targetProfileDir, extStates, out matched, out stateDetail);
+                                result.ExtensionStatesRestored = matched;
+                                result.StateDetail = stateDetail ?? "";
+                            }
                             string detail;
                             bool ok = ChromePrefIntegrity.ReforgeProfile(targetProfileDir, opt.BrowserExePath, oldSamples, out detail);
                             result.PermissionsReforged = ok;
                             result.PermissionDetail = detail ?? "";
                             if (!ok) result.Warnings.Add("扩展权限自动修复失败：" + detail);
                         }
+                    }
+                }
+                else if (extStates.Count > 0 && File.Exists(Path.Combine(targetProfileDir, "Secure Preferences")))
+                {
+                    // 仅恢复扩展数据模式：不改其它浏览器偏好，只同步扩展开关状态并重算校验
+                    if (opt.Progress != null) opt.Progress("正在恢复扩展开关状态…", 93);
+                    List<MacValidationSample> oldSamples = null;
+                    try { oldSamples = ChromePrefIntegrity.CaptureValidationSamples(targetProfileDir); } catch { }
+                    int matched, changed;
+                    string stateDetail;
+                    changed = ChromePrefIntegrity.ApplyExtensionStatesToProfile(targetProfileDir, extStates, out matched, out stateDetail);
+                    result.ExtensionStatesRestored = matched;
+                    result.StateDetail = stateDetail ?? "";
+                    if (changed > 0)
+                    {
+                        string detail;
+                        bool ok = ChromePrefIntegrity.ReforgeProfile(targetProfileDir, opt.BrowserExePath, oldSamples, out detail);
+                        if (!ok) result.Warnings.Add("扩展开关状态已写入，但重新签名失败：" + detail);
                     }
                 }
             }

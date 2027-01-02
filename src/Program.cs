@@ -387,6 +387,8 @@ namespace BrowserExtBackup
             Console.WriteLine("REGISTRATION_RESTORED {0}", res.RegistrationRestored);
             Console.WriteLine("PERMISSIONS_REFORGED {0}", res.PermissionsReforged);
             Console.WriteLine("PERMISSION_DETAIL {0}", res.PermissionDetail ?? "");
+            Console.WriteLine("EXTENSION_STATES_RESTORED {0}", res.ExtensionStatesRestored);
+            Console.WriteLine("STATE_DETAIL {0}", res.StateDetail ?? "");
             Console.WriteLine("SAFETY_ZIP {0}", res.SafetyZip ?? "");
             foreach (string w in res.Warnings) Console.WriteLine("WARN {0}", w);
             return 0;
@@ -833,7 +835,7 @@ namespace BrowserExtBackup
             p2.Controls.Add(rbFull);
 
             rbData = new RadioButton();
-            rbData.Text = "仅恢复扩展数据：不改目标浏览器配置（目标机已装好同款扩展时用，恢复后扩展的设置生效）";
+            rbData.Text = "仅恢复扩展数据：不改其它浏览器偏好，仅同步备份时的扩展开关状态（启用/禁用）";
             rbData.AutoSize = true;
             rbData.Location = new Point(18, 167);
             rbData.ForeColor = ColText;
@@ -1430,8 +1432,8 @@ namespace BrowserExtBackup
             bool full = rbFull.Checked && currentHasReg;
 
             string modeText = full
-                ? "完整迁移（会覆盖目标配置的浏览器偏好与扩展注册信息）"
-                : "仅恢复扩展数据（不改动目标浏览器配置）";
+                ? "完整迁移（会覆盖目标配置的浏览器偏好与扩展注册信息，并恢复扩展启用/禁用状态）"
+                : "仅恢复扩展数据（不改其它浏览器偏好，仅同步扩展启用/禁用状态）";
             string confirm = string.Format(
                 "即将把备份中的「{0}」配置恢复到：\n\n浏览器：{1}\n目标配置：{2}\n恢复模式：{3}\n\n恢复前会自动把目标配置现有的扩展数据备份到 pre-restore 目录；扩展数据与已存在的扩展程序会被替换。\n\n确定继续吗？",
                 sourceProfile, tb.DisplayName, targetProfile, modeText);
@@ -1525,6 +1527,8 @@ namespace BrowserExtBackup
             sb.AppendLine("注册信息：" + regText);
             if (full && res.RegistrationRestored)
                 sb.AppendLine("扩展权限：" + (res.PermissionsReforged ? "已自动修复（" + res.PermissionDetail + "）" : "未能自动修复（" + res.PermissionDetail + "）"));
+            if (res.ExtensionStatesRestored > 0)
+                sb.AppendLine("扩展开关状态：" + res.StateDetail);
             sb.AppendLine("保险备份：" + safetyText);
             if (res.Warnings.Count > 0) sb.AppendLine("警告：" + res.Warnings.Count + " 条（见日志）");
             sb.AppendLine();

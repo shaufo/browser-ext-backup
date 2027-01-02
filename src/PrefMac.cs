@@ -19,6 +19,15 @@ namespace BrowserExtBackup
         public string Mac;
     }
 
+    public class ExtensionStateInfo
+    {
+        public string Id;
+        public bool Enabled = true;
+        public bool HasLegacyState;
+        public int LegacyState = 1;
+        public List<int> DisableReasons = new List<int>();
+    }
+
     internal enum JKind { Null, Bool, Number, String, Array, Object }
 
     internal class JProp
@@ -792,6 +801,218 @@ namespace BrowserExtBackup
                 detail = "重算 Secure Preferences 失败：" + ex.Message;
                 return false;
             }
+        }
+
+        private static bool TryReadInt(JNode n, out int value)
+        {
+            value = 0;
+            if (n == null) return false;
+            if (n.Kind == JKind.Number) return int.TryParse(n.Str, out value);
+            if (n.Kind == JKind.String) return int.TryParse(n.Str, out value);
+            if (n.Kind == JKind.Bool) { value = n.BoolVal ? 1 : 0; return true; }
+            return false;
+        }
+
+        private static List<int> ReadIntArray(JNode n)
+        {
+            List<int> list = new List<int>();
+            if (n == null || n.Kind != JKind.Array) return list;
+            foreach (JNode it in n.Items)
+            {
+                int v;
+                if (TryReadInt(it, out v)) list.Add(v);
+            }
+            return list;
+        }
+
+        private static JNode IntArrayNode(List<int> list)
+        {
+            JNode arr = JNode.Array();
+            foreach (int v in list) arr.Items.Add(JNode.Number(v.ToString()));
+            return arr;
+        }
+
+        private static bool IntListsEqual(List<int> a, List<int> b)
+        {
+            if (a == null) a = new List<int>();
+            if (b == null) b = new List<int>();
+            if (a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; i++) if (a[i] != b[i]) return false;
+            return true;
+        }
+
+        /// <summary>
+        /// 读取 Secure Preferences 中每个扩展的启用/禁用状态。
+        /// Chrome 新版用 disable_reasons 判断（空 = 启用，非空 = 禁用），旧版可能带 state 字段（1 启用 / 0 禁用）。
+        /// </summary>
+        public static List<ExtensionStateInfo> ReadExtensionStates(string profileDir)
+        {
+            try
+            {
+                string spfPath = Path.Combine(profileDir, "Secure Preferences");
+                if (!File.Exists(spfPath)) return new List<ExtensionStateInfo>();
+                return ReadExtensionStatesFromSpfJson(Utf8NoBom(spfPath));
+            }
+            catch { return new List<ExtensionStateInfo>(); }
+        }
+
+        public static List<ExtensionStateInfo> ReadExtensionStatesFromSpfJson(string spfJson)
+        {
+            List<ExtensionStateInfo> result = new List<ExtensionStateInfo>();
+            JNode spf = MiniJson.Parse(spfJson);
+            JNode ext = spf.GetProp("extensions");
+            JNode settings = ext == null ? null : ext.GetProp("settings");
+            if (settings == null || settings.Kind != JKind.Object) return result;
+            foreach (JProp p in settings.Props)
+            {
+                if (p.Value == null || p.Value.Kind != JKind.Object) continue;
+                ExtensionStateInfo st = new ExtensionStateInfo();
+                st.Id = p.Key;
+                JNode dr = p.Value.GetProp("disable_reasons");
+                if (dr != null) st.DisableReasons = ReadIntArray(dr);
+                JNode legacy = p.Value.GetProp("state");
+                int lv;
+                if (legacy != null && TryReadInt(legacy, out lv))
+                {
+                    st.HasLegacyState = true;
+                    st.LegacyState = lv;
+                }
+                st.Enabled = st.DisableReasons.Count == 0 && !(st.HasLegacyState && st.LegacyState == 0);
+                result.Add(st);
+            }
+            return result;
+        }
+
+        public static List<ExtensionStateInfo> ParseExtensionStatesJson(string jsonText)
+        {
+            List<ExtensionStateInfo> result = new List<ExtensionStateInfo>();
+            if (string.IsNullOrEmpty(jsonText)) return result;
+            JNode root = MiniJson.Parse(jsonText);
+            JNode exts = root.GetProp("extensions");
+            if (exts == null || exts.Kind != JKind.Object) return result;
+            foreach (JProp p in exts.Props)
+            {
+                if (p.Value == null || p.Value.Kind != JKind.Object) continue;
+                ExtensionStateInfo st = new ExtensionStateInfo();
+                st.Id = p.Key;
+                JNode en = p.Value.GetProp("enabled");
+                if (en != null && en.Kind == JKind.Bool) st.Enabled = en.BoolVal;
+                JNode dr = p.Value.GetProp("disable_reasons");
+                if (dr != null) st.DisableReasons = ReadIntArray(dr);
+                JNode legacy = p.Value.GetProp("state");
+                int lv;
+                if (legacy != null && TryReadInt(legacy, out lv))
+                {
+                    st.HasLegacyState = true;
+                    st.LegacyState = lv;
+                }
+                result.Add(st);
+            }
+            return result;
+        }
+
+        public static string BuildExtensionStatesJson(string profileDir)
+        {
+            List<ExtensionStateInfo> states = ReadExtensionStates(profileDir);
+            JNode root = JNode.Object();
+            root.SetProp("formatVersion", JNode.Number("1"));
+            root.SetProp("createdAt", JNode.String(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")));
+            JNode exts = JNode.Object();
+            foreach (ExtensionStateInfo st in states)
+            {
+                JNode e = JNode.Object();
+                e.SetProp("enabled", JNode.Bool(st.Enabled));
+                e.SetProp("disable_reasons", IntArrayNode(st.DisableReasons));
+                if (st.HasLegacyState) e.SetProp("state", JNode.Number(st.LegacyState.ToString()));
+                exts.SetProp(st.Id, e);
+            }
+            root.SetProp("extensions", exts);
+            return MiniJson.Serialize(root, false);
+        }
+
+        /// <summary>
+        /// 把备份中的扩展启用/禁用状态写回目标配置的 Secure Preferences（只改状态字段，不覆盖其它设置）。
+        /// 返回实际更新状态的扩展数量；matched 为在目标配置中找到的扩展数量。
+        /// </summary>
+        public static int ApplyExtensionStatesToProfile(string profileDir, List<ExtensionStateInfo> states,
+            out int matched, out string detail)
+        {
+            matched = 0;
+            detail = "";
+            if (states == null || states.Count == 0) return 0;
+            string spfPath = Path.Combine(profileDir, "Secure Preferences");
+            if (!File.Exists(spfPath)) { detail = "目标配置中没有 Secure Preferences，跳过扩展开关状态恢复"; return 0; }
+            JNode spf = LoadJsonFile(spfPath, true);
+            JNode ext = spf.GetProp("extensions");
+            JNode settings = ext == null ? null : ext.GetProp("settings");
+            if (settings == null || settings.Kind != JKind.Object)
+            {
+                detail = "目标配置的 Secure Preferences 中没有 extensions.settings，跳过扩展开关状态恢复";
+                return 0;
+            }
+            int updated = 0;
+            foreach (ExtensionStateInfo st in states)
+            {
+                JNode dst = settings.GetProp(st.Id);
+                if (dst == null || dst.Kind != JKind.Object) continue;
+                matched++;
+                bool changed = false;
+
+                List<int> desiredReasons;
+                if (st.Enabled) desiredReasons = new List<int>();
+                else if (st.DisableReasons != null && st.DisableReasons.Count > 0) desiredReasons = new List<int>(st.DisableReasons);
+                else desiredReasons = new List<int>(new int[] { 1 }); // 旧版 state=0：按用户手动禁用处理
+
+                JNode curReasonsNode = dst.GetProp("disable_reasons");
+                if (curReasonsNode != null)
+                {
+                    List<int> curReasons = ReadIntArray(curReasonsNode);
+                    if (!IntListsEqual(curReasons, desiredReasons))
+                    {
+                        dst.SetProp("disable_reasons", IntArrayNode(desiredReasons));
+                        changed = true;
+                    }
+                }
+                else if (!st.Enabled)
+                {
+                    // 目标是启用状态（没有 disable_reasons 字段），需要显式写入禁用原因
+                    dst.SetProp("disable_reasons", IntArrayNode(desiredReasons));
+                    changed = true;
+                }
+
+                JNode curLegacyNode = dst.GetProp("state");
+                if (st.HasLegacyState)
+                {
+                    int curLegacy;
+                    if (curLegacyNode == null || !TryReadInt(curLegacyNode, out curLegacy) || curLegacy != st.LegacyState)
+                    {
+                        dst.SetProp("state", JNode.Number(st.LegacyState.ToString()));
+                        changed = true;
+                    }
+                }
+                else if (curLegacyNode != null)
+                {
+                    int desiredLegacy = st.Enabled ? 1 : 0;
+                    int curLegacy;
+                    if (!TryReadInt(curLegacyNode, out curLegacy) || curLegacy != desiredLegacy)
+                    {
+                        dst.SetProp("state", JNode.Number(desiredLegacy.ToString()));
+                        changed = true;
+                    }
+                }
+
+                if (changed) updated++;
+            }
+            if (updated > 0)
+            {
+                WriteUtf8NoBom(spfPath, MiniJson.Serialize(spf, false));
+                detail = "匹配 " + matched + " 个扩展，更新 " + updated + " 个启用/禁用状态";
+            }
+            else
+            {
+                detail = "匹配 " + matched + " 个扩展，状态均与备份一致";
+            }
+            return updated;
         }
 
         /// <summary>

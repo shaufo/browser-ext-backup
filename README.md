@@ -11,12 +11,13 @@
 - 🌐 支持 **Google Chrome** 与 **Microsoft Edge**（Chromium 内核），自动识别用户数据目录
 - 🧩 支持多配置文件；完整迁移 / 仅恢复扩展数据两种模式；恢复前自动保险备份（pre-restore）
 - 🔐 **扩展权限自动保留**（v1.4.0）：完整迁移后自动按新电脑的 Windows 用户重算 Chrome `Secure Preferences` 校验，解决换机恢复后 AdGuard「允许运行用户脚本」、站点访问、文件访问、无痕模式等权限被重置的问题；另提供「仅修复扩展权限」按钮，不用重新恢复整份数据即可补回权限
+- ⏯️ **扩展开关状态备份**（v1.5.0）：备份时记录每个扩展当前的启用/禁用状态（写入 `extension-states.json`，并在 `扩展清单.html` 的状态列显示），恢复时按备份还原；完整迁移和仅恢复扩展数据两种模式都支持
 - ☁️ **Google Drive 云备份**（v1.3.1）：程序内置 OAuth 桌面客户端，点「登录 Google 账号」即可在浏览器里一键登录授权（不用去 Google Cloud 建项目、不用填 Client ID/密钥；等待授权时可点「取消登录」或直接关闭程序）；云备份页点「一键备份到 Google Drive」会自动按本地页当前选择的浏览器/配置生成备份并直接上传（不用手动选 zip），新电脑登录同一账号即可下载恢复，可设置云端保留最近 N 份
 - 🖥️ 卡片式图形界面 + 命令行模式（`--list` / `--info` / `--backup` / `--restore` / `--fix-permissions` / `--drive-*`）
 
 ## 下载
 
-前往 [Releases](https://github.com/shaufo/browser-ext-backup/releases/latest) 下载 `browser-ext-backup-v1.4.0.zip`（内含 `浏览器扩展备份.exe` + 使用说明），解压后双击 `浏览器扩展备份.exe` 即可。
+前往 [Releases](https://github.com/shaufo/browser-ext-backup/releases/latest) 下载 `browser-ext-backup-v1.5.0.zip`（内含 `浏览器扩展备份.exe` + 使用说明），解压后双击 `浏览器扩展备份.exe` 即可。
 
 也可以克隆源码后运行 `build.ps1` 自行编译（需要 Windows 自带的 .NET Framework 4.x `csc.exe`，无需安装 SDK）。
 
@@ -32,20 +33,21 @@
 
 1. 新电脑先安装并**至少打开一次** Chrome / Edge（生成 `Default` 配置目录），然后完全关闭浏览器。
 2. 打开 exe →「② 从备份文件恢复」→ 选择备份 zip → 选择目标浏览器与配置 → 选择恢复模式 → 点击 **开始恢复**。
-3. 重新打开浏览器，在 `chrome://extensions`（Edge 为 `edge://extensions`）检查扩展是否都在；完整迁移会自动修复扩展权限（v1.4.0），若个别扩展仍被停用，手动开启即可。
+3. 重新打开浏览器，在 `chrome://extensions`（Edge 为 `edge://extensions`）检查扩展是否都在、启用/禁用状态是否与备份时一致；完整迁移会自动修复扩展权限（v1.4.0），若个别扩展仍被停用，手动开启即可。
 4. 如果已经用旧版本恢复过、发现 AdGuard 等扩展的「允许运行用户脚本」或站点权限没打开：在「② 从备份文件恢复」选择当时的备份 zip 和目标浏览器，点击 **仅修复扩展权限**，程序会从备份中读取各扩展的权限字段写回并重新签名，不覆盖扩展数据、书签和浏览记录。
 
 | 恢复模式 | 适用场景 | 做了什么 |
 | --- | --- | --- |
 | **完整迁移**（默认） | 换电脑 / 新配置，扩展直接全部出现 | 恢复扩展程序 + 全部扩展数据 + 扩展注册信息与浏览器偏好（Preferences、Secure Preferences），并按目标电脑重算扩展权限校验 |
-| **仅恢复扩展数据** | 目标机日常在用，不想动浏览器配置 | 只恢复扩展程序文件与扩展数据，不动目标浏览器的 Preferences（目标机需已有同 ID 扩展） |
+| **仅恢复扩展数据** | 目标机日常在用，不想动浏览器配置 | 只恢复扩展程序文件与扩展数据，不动其它浏览器偏好；仍会同步备份中的扩展启用/禁用状态（目标机需已有同 ID 扩展） |
 
 ### 备份内容
 
 - 扩展程序本体 `Extensions\<id>\<version>`
 - 扩展设置数据：`Local Extension Settings`（`chrome.storage.local`）、`Sync Extension Settings`、`Extension Rules`、`Extension Scripts`、`Extension State`、`Managed Extension Settings`、`UnpackedExtensions`、`IndexedDB\chrome-extension_*`
 - 扩展注册信息：`_registration\Preferences`、`_registration\Secure Preferences`（仅「完整迁移」时写回）
-- `backup-info.json`、`扩展清单.html`（每个扩展的名称、ID、版本、商店链接）
+- 扩展开关状态：`extension-states.json`（每个扩展备份时是启用还是禁用，以及禁用原因；即使不包含注册信息也会保存）
+- `backup-info.json`、`扩展清单.html`（每个扩展的名称、ID、版本、启用状态、商店链接）
 
 **不备份**：书签、历史记录、密码、Cookie、下载记录、普通网站的 Local Storage。
 
@@ -65,8 +67,9 @@
 
 > 云备份需要网络能访问 Google。正式发布的 exe 内置了桌面 OAuth 客户端；如果从源码自行编译且没有 `oauth-client.local.json`，程序不含内置凭据，需要用命令行 `--drive-config` 配置自己的 OAuth 客户端后才能登录。
 
-## 实测验证（v1.4.0 / v1.3.1 / v1.3.0 / v1.2.0 / v1.1.0 / v1.0.0）
+## 实测验证（v1.5.0 / v1.4.0 / v1.3.1 / v1.3.0 / v1.2.0 / v1.1.0 / v1.0.0）
 
+- v1.5.0 扩展开关状态：备份 zip 正确生成 `extension-states.json`（逐一记录启用/禁用与 `disable_reasons`），即使 `--no-registration` 也会保存；模拟目标配置状态被改反后，完整迁移和仅恢复扩展数据两种模式都能把状态恢复为备份值，且重算后 65 项 MAC 与 `super_mac` 校验全部通过
 - v1.4.0 权限修复（Chrome 159 实测）：在临时配置副本上重算 `Secure Preferences` 后启动 Chrome，通过扩展 API 确认 AdGuard 的 `userScriptsAccess.isEnabled=true`、`runtimeHostPermissions.hostAccess=ON_ALL_SITES`、`<all_urls>` 已授权；全部 65 项 MAC 与 `super_mac` 校验 0 项不匹配；模拟权限被重置后执行「仅修复扩展权限」，AdGuard 的 `user_scripts_enabled` / `allowlist` / 站点访问均恢复为备份值
 - 备份：本机 Chrome `Default` 22 个扩展，约 11 秒，zip 116.9 MB（含扩展本体约 260 MB + 扩展数据）
 - 完整迁移恢复：恢复到临时全新用户目录后启动 Chrome 159，`chrome://extensions-internals` 确认 29 个扩展全部加载（21 个商店扩展 + 4 个解压扩展 + 4 个内置），Tampermonkey 等扩展的 LevelDB 设置文件均在
