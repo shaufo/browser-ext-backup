@@ -91,6 +91,8 @@ namespace BrowserExtBackup
         public string PermissionDetail = "";
         public int ExtensionStatesRestored;
         public string StateDetail = "";
+        public int ManualExtensionsRestored;
+        public string ManualExtensionDetail = "";
         public string SafetyZip;
         public List<string> Warnings = new List<string>();
     }
@@ -117,7 +119,7 @@ namespace BrowserExtBackup
 
     public static class Core
     {
-        public const string AppVersion = "1.5.0";
+        public const string AppVersion = "1.6.0";
         public const string FormatName = "browser-ext-backup";
         public const char Sep = '\u0001'; // HTML 表格用不到
 
@@ -382,12 +384,63 @@ namespace BrowserExtBackup
                 }
             }
 
-            // 2. 解压安装（UnpackedExtensions）
+            // 2. 手动安装 / 解压加载（location=4/8，源目录可能在配置文件外）
             string unRoot = Path.Combine(profileDir, "UnpackedExtensions");
+            HashSet<string> handledUnpacked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<ManualExtensionInfo> manualList = new List<ManualExtensionInfo>();
+            try { manualList = ChromePrefIntegrity.ReadManualExtensions(profileDir); } catch { }
+            foreach (ManualExtensionInfo m in manualList)
+            {
+                if (m == null || string.IsNullOrEmpty(m.Id)) continue;
+                if (map.ContainsKey(m.Id)) continue;
+                ExtensionInfo info = new ExtensionInfo();
+                info.Id = m.Id;
+                info.Source = "手动";
+                info.IsKnown = true;
+                info.Name = m.Name ?? "";
+                info.Version = m.Version ?? "";
+                bool exists = false;
+                try { exists = !string.IsNullOrEmpty(m.OriginalPath) && Directory.Exists(m.OriginalPath); } catch { }
+                if (exists)
+                {
+                    ExtensionInfo tmp = new ExtensionInfo();
+                    try { FillFromManifest(tmp, m.OriginalPath); } catch { }
+                    if (!string.IsNullOrWhiteSpace(tmp.Name)) info.Name = tmp.Name;
+                    if (!string.IsNullOrWhiteSpace(tmp.Version)) info.Version = tmp.Version;
+                }
+                if (string.IsNullOrEmpty(info.Name)) info.Name = "(手动扩展)";
+                info.HasData = Directory.Exists(Path.Combine(storageRoot, m.Id));
+                if (stateMap.ContainsKey(m.Id)) info.Enabled = stateMap[m.Id];
+                list.Add(info);
+                map[m.Id] = info;
+                try
+                {
+                    if (m.Internal && !string.IsNullOrEmpty(m.UnpackedRel))
+                        handledUnpacked.Add(Path.GetFullPath(Path.Combine(unRoot, m.UnpackedRel.Replace('/', '\\'))).TrimEnd('\\'));
+                    else if (exists)
+                        handledUnpacked.Add(Path.GetFullPath(m.OriginalPath).TrimEnd('\\'));
+                }
+                catch { }
+            }
+
+            // 2.1 配置文件内 UnpackedExtensions 中未被注册信息覆盖的目录（兜底显示）
             if (Directory.Exists(unRoot))
             {
                 foreach (string d in Directory.GetDirectories(unRoot))
                 {
+                    string dfull = "";
+                    try { dfull = Path.GetFullPath(d).TrimEnd('\\'); } catch { dfull = d; }
+                    bool handled = false;
+                    foreach (string hp in handledUnpacked)
+                    {
+                        if (dfull.Equals(hp, StringComparison.OrdinalIgnoreCase) ||
+                            dfull.StartsWith(hp + "\\", StringComparison.OrdinalIgnoreCase))
+                        {
+                            handled = true;
+                            break;
+                        }
+                    }
+                    if (handled) continue;
                     ExtensionInfo info = new ExtensionInfo();
                     info.Id = Path.GetFileName(d);
                     info.Source = "解压";
@@ -491,6 +544,11 @@ namespace BrowserExtBackup
             public string Content;   // 非空时直接写入这段文本（用于扩展开关状态等元数据）
         }
 
+        private static readonly HashSet<string> ManualExcludeDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".git", ".svn", ".hg", "node_modules"
+        };
+
         private static void CollectDir(string srcDir, string zipPrefix, List<FileEntry> files, List<string> warnings)
         {
             if (!Directory.Exists(srcDir)) return;
@@ -514,6 +572,50 @@ namespace BrowserExtBackup
                     files.Add(fe);
                 }
                 catch (Exception ex) { warnings.Add(f + "：" + ex.Message); }
+            }
+        }
+
+        /// <summary>
+        /// 收集手动加载扩展的源码目录，跳过 .git / node_modules 等与扩展运行无关的大目录。
+        /// </summary>
+        private static void CollectManualDir(string srcDir, string zipPrefix, List<FileEntry> files, List<string> warnings)
+        {
+            if (!Directory.Exists(srcDir)) return;
+            try { CollectManualDirRec(srcDir, "", zipPrefix, files, warnings); }
+            catch (Exception ex) { warnings.Add("枚举手动扩展目录失败 " + srcDir + "：" + ex.Message); }
+        }
+
+        private static void CollectManualDirRec(string dir, string relPrefix, string zipPrefix, List<FileEntry> files, List<string> warnings)
+        {
+            string[] fileList;
+            try { fileList = Directory.GetFiles(dir); }
+            catch (Exception ex) { warnings.Add("枚举失败 " + dir + "：" + ex.Message); return; }
+            foreach (string f in fileList)
+            {
+                try
+                {
+                    FileInfo fi = new FileInfo(f);
+                    FileEntry fe = new FileEntry();
+                    fe.SourcePath = f;
+                    fe.Length = fi.Length;
+                    fe.EntryName = zipPrefix + relPrefix + fi.Name;
+                    files.Add(fe);
+                }
+                catch (Exception ex) { warnings.Add(f + "：" + ex.Message); }
+            }
+            string[] dirList;
+            try { dirList = Directory.GetDirectories(dir); }
+            catch (Exception ex) { warnings.Add("枚举失败 " + dir + "：" + ex.Message); return; }
+            foreach (string d in dirList)
+            {
+                try
+                {
+                    DirectoryInfo di = new DirectoryInfo(d);
+                    if (ManualExcludeDirs.Contains(di.Name)) continue;
+                    if ((di.Attributes & FileAttributes.ReparsePoint) != 0) continue; // 避免符号链接/目录联接造成循环
+                    CollectManualDirRec(d, relPrefix + di.Name + "/", zipPrefix, files, warnings);
+                }
+                catch (Exception ex) { warnings.Add(d + "：" + ex.Message); }
             }
         }
 
@@ -575,6 +677,52 @@ namespace BrowserExtBackup
                 }
             }
             catch (Exception ex) { warnings.Add("读取扩展开关状态失败：" + ex.Message); }
+
+            // 手动安装 / 加载的扩展：外部源目录打包进备份，配置内目录随 UnpackedExtensions 整目录备份
+            try
+            {
+                List<ManualExtensionInfo> manual = ChromePrefIntegrity.ReadManualExtensions(profileDir);
+                foreach (ManualExtensionInfo m in manual)
+                {
+                    if (m == null || string.IsNullOrEmpty(m.Id)) continue;
+                    if (m.Name == null) m.Name = "";
+                    if (m.Internal)
+                    {
+                        string rel = (m.UnpackedRel ?? "").Replace('/', '\\');
+                        string full = Path.Combine(profileDir, "UnpackedExtensions", rel);
+                        if (!Directory.Exists(full))
+                            warnings.Add("手动扩展「" + m.Name + "」的目录不存在：" + m.OriginalPath);
+                        continue;
+                    }
+                    string srcDir = m.OriginalPath;
+                    if (!string.IsNullOrEmpty(srcDir) && Directory.Exists(srcDir))
+                    {
+                        int before = files.Count;
+                        string bundleDir = "UnpackedExtensionFiles/" + m.Id;
+                        CollectManualDir(srcDir, pfx + bundleDir + "/", files, warnings);
+                        if (files.Count > before)
+                        {
+                            m.HasBundle = true;
+                            m.BundleDir = bundleDir;
+                        }
+                        else
+                        {
+                            warnings.Add("手动扩展「" + m.Name + "」没有可备份的文件：" + srcDir);
+                        }
+                    }
+                    else
+                    {
+                        warnings.Add("手动扩展「" + m.Name + "」的源目录不存在，无法备份文件：" + (srcDir ?? ""));
+                    }
+                }
+                string manualJson = ChromePrefIntegrity.BuildManualExtensionsJson(manual);
+                FileEntry me = new FileEntry();
+                me.EntryName = pfx + "manual-extensions.json";
+                me.Content = manualJson;
+                me.Length = Encoding.UTF8.GetByteCount(manualJson);
+                files.Add(me);
+            }
+            catch (Exception ex) { warnings.Add("读取/备份手动扩展失败：" + ex.Message); }
         }
 
         private static string BuildInfoJson(BrowserInfo browser, List<ProfileInfo> profiles, bool includeExt)
@@ -938,6 +1086,84 @@ namespace BrowserExtBackup
             return zipPath;
         }
 
+        private static bool ManualDirHasManifestKey(string dir)
+        {
+            try
+            {
+                string mp = Path.Combine(dir, "manifest.json");
+                if (!File.Exists(mp)) return false;
+                string json = File.ReadAllText(mp, Encoding.UTF8);
+                return Regex.IsMatch(json, "\"key\"\\s*:\\s*\"[^\"]+\"");
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// 无 manifest key 的手动扩展 ID 由绝对路径散列得到；恢复目录变化后把按旧 ID 存放的
+        /// chrome.storage 目录与 IndexedDB 目录迁移到新 ID。
+        /// </summary>
+        private static void RenameExtensionDataForRemap(string targetProfileDir, string oldId, string newId, List<string> warnings)
+        {
+            if (string.IsNullOrEmpty(oldId) || string.IsNullOrEmpty(newId) || string.Equals(oldId, newId, StringComparison.OrdinalIgnoreCase))
+                return;
+            foreach (string d in PerIdDataDirs)
+            {
+                string oldDir = Path.Combine(Path.Combine(targetProfileDir, d), oldId);
+                string newDir = Path.Combine(Path.Combine(targetProfileDir, d), newId);
+                if (!Directory.Exists(oldDir)) continue;
+                try
+                {
+                    if (Directory.Exists(newDir)) Directory.Delete(newDir, true);
+                    Directory.Move(oldDir, newDir);
+                }
+                catch (Exception ex)
+                {
+                    warnings.Add("迁移扩展存储目录失败（" + d + "）：" + ex.Message);
+                }
+            }
+            string idb = Path.Combine(targetProfileDir, "IndexedDB");
+            if (!Directory.Exists(idb)) return;
+            string oldPrefix = "chrome-extension_" + oldId + "_";
+            try
+            {
+                foreach (string sub in Directory.GetDirectories(idb))
+                {
+                    string name = Path.GetFileName(sub);
+                    if (!name.StartsWith(oldPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                    string newName = "chrome-extension_" + newId + "_" + name.Substring(oldPrefix.Length);
+                    string dest = Path.Combine(idb, newName);
+                    try
+                    {
+                        if (Directory.Exists(dest)) Directory.Delete(dest, true);
+                        Directory.Move(sub, dest);
+                    }
+                    catch (Exception ex)
+                    {
+                        warnings.Add("迁移 IndexedDB 目录失败：" + ex.Message);
+                    }
+                }
+            }
+            catch (Exception ex) { warnings.Add("枚举 IndexedDB 目录失败：" + ex.Message); }
+        }
+
+        private static void RemapStateIds(List<ExtensionStateInfo> states, List<ManualExtensionInfo> manual)
+        {
+            if (states == null || states.Count == 0 || manual == null || manual.Count == 0) return;
+            Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ManualExtensionInfo m in manual)
+            {
+                if (m == null) continue;
+                if (!string.IsNullOrEmpty(m.TargetId) && !string.Equals(m.Id, m.TargetId, StringComparison.OrdinalIgnoreCase))
+                    map[m.Id] = m.TargetId;
+            }
+            if (map.Count == 0) return;
+            foreach (ExtensionStateInfo st in states)
+            {
+                string nid;
+                if (st != null && !string.IsNullOrEmpty(st.Id) && map.TryGetValue(st.Id, out nid)) st.Id = nid;
+            }
+        }
+
         public static RestoreResult Restore(RestoreOptions opt)
         {
             if (!File.Exists(opt.ZipPath)) throw new Exception("找不到备份文件：" + opt.ZipPath);
@@ -945,6 +1171,7 @@ namespace BrowserExtBackup
             if (string.IsNullOrEmpty(opt.TargetProfile)) opt.TargetProfile = "Default";
 
             RestoreResult result = new RestoreResult();
+            string manualRegDetail = "";
             if (opt.Progress != null) opt.Progress("正在读取备份信息…", 3);
 
             List<string> zipProfiles = GetZipProfiles(opt.ZipPath);
@@ -1020,6 +1247,21 @@ namespace BrowserExtBackup
                     }
                 }
 
+                // 2.1 读取备份中的手动扩展清单与源 Secure Preferences（用于补全注册信息）
+                List<ManualExtensionInfo> manual = new List<ManualExtensionInfo>();
+                string srcSpfText = null;
+                try
+                {
+                    string srcSpfPath = Path.Combine(stage, "_registration", "Secure Preferences");
+                    if (File.Exists(srcSpfPath)) srcSpfText = File.ReadAllText(srcSpfPath, Encoding.UTF8);
+                    string manualJsonPath = Path.Combine(stage, "manual-extensions.json");
+                    if (File.Exists(manualJsonPath))
+                        manual = ChromePrefIntegrity.ParseManualExtensionsJson(File.ReadAllText(manualJsonPath, Encoding.UTF8));
+                    else if (!string.IsNullOrEmpty(srcSpfText))
+                        manual = ChromePrefIntegrity.ReadManualExtensionsFromSpfJson(srcSpfText, null); // 兼容旧备份
+                }
+                catch (Exception ex) { result.Warnings.Add("读取备份中的手动扩展清单失败：" + ex.Message); }
+
                 // 3. 应用扩展数据
                 if (opt.Progress != null) opt.Progress("正在恢复扩展数据…", 55);
                 int step = 0;
@@ -1092,6 +1334,68 @@ namespace BrowserExtBackup
                     }
                 }
 
+                // 3.4.1 手动安装 / 解压加载的扩展文件
+                if (manual.Count > 0)
+                {
+                    if (opt.Progress != null) opt.Progress("正在恢复手动安装的扩展…", 91);
+                    string tUnpacked = Path.GetFullPath(Path.Combine(targetProfileDir, "UnpackedExtensions"));
+                    Directory.CreateDirectory(tUnpacked);
+                    string tUnpackedPrefix = tUnpacked.EndsWith("\\") ? tUnpacked : tUnpacked + "\\";
+                    foreach (ManualExtensionInfo m in manual)
+                    {
+                        if (m == null || string.IsNullOrEmpty(m.Id)) continue;
+                        string name = string.IsNullOrEmpty(m.Name) ? m.Id : m.Name;
+                        string dest = "";
+                        if (m.Internal)
+                        {
+                            string rel = (m.UnpackedRel ?? "").Replace('/', '\\').TrimStart('\\');
+                            if (rel.Length > 0)
+                            {
+                                try
+                                {
+                                    string candidate = Path.GetFullPath(Path.Combine(tUnpacked, rel));
+                                    if (!candidate.StartsWith(tUnpackedPrefix, StringComparison.OrdinalIgnoreCase))
+                                        result.Warnings.Add("跳过异常的手动扩展路径：" + name);
+                                    else if (Directory.Exists(candidate)) dest = candidate;
+                                    else result.Warnings.Add("备份中缺少手动扩展「" + name + "」的目录：" + rel);
+                                }
+                                catch (Exception ex) { result.Warnings.Add("恢复手动扩展「" + name + "」失败：" + ex.Message); }
+                            }
+                        }
+                        else
+                        {
+                            string bundleStage = Path.Combine(stage, "UnpackedExtensionFiles", m.Id);
+                            if (Directory.Exists(bundleStage))
+                            {
+                                try
+                                {
+                                    dest = Path.GetFullPath(Path.Combine(tUnpacked, m.Id));
+                                    ReplaceDirectory(bundleStage, dest);
+                                }
+                                catch (Exception ex)
+                                {
+                                    result.Warnings.Add("恢复手动扩展「" + name + "」文件失败：" + ex.Message);
+                                    dest = "";
+                                }
+                            }
+                            else
+                            {
+                                result.Warnings.Add("备份中未包含手动扩展「" + name + "」的文件（可能是旧版备份）");
+                            }
+                        }
+                        if (string.IsNullOrEmpty(dest) || !Directory.Exists(dest)) continue;
+
+                        m.TargetPath = dest;
+                        bool hasKey = ManualDirHasManifestKey(dest);
+                        if (hasKey) m.TargetId = m.Id;
+                        else m.TargetId = ChromePrefIntegrity.ChromePathExtensionId(dest);
+                        if (string.IsNullOrEmpty(m.TargetId)) m.TargetId = m.Id;
+                        if (!string.Equals(m.TargetId, m.Id, StringComparison.OrdinalIgnoreCase))
+                            RenameExtensionDataForRemap(targetProfileDir, m.Id, m.TargetId, result.Warnings);
+                        result.ManualExtensionsRestored++;
+                    }
+                }
+
                 // 3.5 扩展注册信息（Preferences / Secure Preferences）与扩展开关状态
                 List<ExtensionStateInfo> extStates = new List<ExtensionStateInfo>();
                 try
@@ -1107,6 +1411,8 @@ namespace BrowserExtBackup
                     }
                 }
                 catch (Exception ex) { result.Warnings.Add("读取备份中的扩展开关状态失败：" + ex.Message); }
+                // 无 key 的手动扩展目录变化后 ID 会改变，同步把开关状态映射到新 ID
+                RemapStateIds(extStates, manual);
 
                 if (opt.RestoreRegistration)
                 {
@@ -1129,7 +1435,16 @@ namespace BrowserExtBackup
                         result.RegistrationRestored = any;
                         if (any && File.Exists(Path.Combine(targetProfileDir, "Secure Preferences")))
                         {
-                            if (opt.Progress != null) opt.Progress("正在恢复扩展开关状态并修复权限校验…", 92);
+                            if (opt.Progress != null) opt.Progress("正在恢复手动扩展与扩展开关状态…", 92);
+                            // 手动扩展：更新路径 / 迁移无 key 扩展的 ID / 补写注册信息
+                            if (manual.Count > 0)
+                            {
+                                int mremap;
+                                string mdetail;
+                                ChromePrefIntegrity.ApplyManualExtensionsToProfile(targetProfileDir, manual, srcSpfText,
+                                    out mremap, out mdetail, result.Warnings);
+                                manualRegDetail = mdetail ?? "";
+                            }
                             if (extStates.Count > 0)
                             {
                                 int matched, changed;
@@ -1145,23 +1460,43 @@ namespace BrowserExtBackup
                             if (!ok) result.Warnings.Add("扩展权限自动修复失败：" + detail);
                         }
                     }
+                    else if (manual.Count > 0)
+                    {
+                        result.Warnings.Add("备份不含注册信息，手动扩展仅恢复了文件，需在浏览器中手动加载或使用包含注册信息的备份");
+                    }
                 }
-                else if (extStates.Count > 0 && File.Exists(Path.Combine(targetProfileDir, "Secure Preferences")))
+                else
                 {
-                    // 仅恢复扩展数据模式：不改其它浏览器偏好，只同步扩展开关状态并重算校验
-                    if (opt.Progress != null) opt.Progress("正在恢复扩展开关状态…", 93);
+                    // 仅恢复扩展数据模式：不改其它浏览器偏好；写入手动扩展注册、同步扩展开关状态并重算校验
+                    string spfPath = Path.Combine(targetProfileDir, "Secure Preferences");
                     List<MacValidationSample> oldSamples = null;
                     try { oldSamples = ChromePrefIntegrity.CaptureValidationSamples(targetProfileDir); } catch { }
-                    int matched, changed;
-                    string stateDetail;
-                    changed = ChromePrefIntegrity.ApplyExtensionStatesToProfile(targetProfileDir, extStates, out matched, out stateDetail);
-                    result.ExtensionStatesRestored = matched;
-                    result.StateDetail = stateDetail ?? "";
-                    if (changed > 0)
+                    int manualChanged = 0;
+                    if (manual.Count > 0 && File.Exists(spfPath))
+                    {
+                        if (opt.Progress != null) opt.Progress("正在写入手动扩展注册信息…", 93);
+                        int mremap;
+                        string mdetail;
+                        manualChanged = ChromePrefIntegrity.ApplyManualExtensionsToProfile(targetProfileDir, manual, srcSpfText,
+                            out mremap, out mdetail, result.Warnings);
+                        manualRegDetail = mdetail ?? "";
+                    }
+                    int stateChanged = 0;
+                    if (extStates.Count > 0 && File.Exists(spfPath))
+                    {
+                        if (opt.Progress != null) opt.Progress("正在恢复扩展开关状态…", 94);
+                        int matched, changed;
+                        string stateDetail;
+                        changed = ChromePrefIntegrity.ApplyExtensionStatesToProfile(targetProfileDir, extStates, out matched, out stateDetail);
+                        result.ExtensionStatesRestored = matched;
+                        result.StateDetail = stateDetail ?? "";
+                        stateChanged = changed;
+                    }
+                    if ((manualChanged > 0 || stateChanged > 0) && File.Exists(spfPath))
                     {
                         string detail;
                         bool ok = ChromePrefIntegrity.ReforgeProfile(targetProfileDir, opt.BrowserExePath, oldSamples, out detail);
-                        if (!ok) result.Warnings.Add("扩展开关状态已写入，但重新签名失败：" + detail);
+                        if (!ok) result.Warnings.Add("手动扩展/扩展开关状态已写入，但重新签名失败：" + detail);
                     }
                 }
             }
@@ -1174,6 +1509,13 @@ namespace BrowserExtBackup
                 try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true); } catch { }
             }
 
+            if (result.ManualExtensionsRestored > 0 || !string.IsNullOrEmpty(manualRegDetail))
+            {
+                StringBuilder mb = new StringBuilder();
+                mb.Append("已恢复手动扩展文件 " + result.ManualExtensionsRestored + " 个");
+                if (!string.IsNullOrEmpty(manualRegDetail)) mb.Append("；" + manualRegDetail);
+                result.ManualExtensionDetail = mb.ToString();
+            }
             if (opt.Progress != null) opt.Progress("恢复完成", 100);
             return result;
         }

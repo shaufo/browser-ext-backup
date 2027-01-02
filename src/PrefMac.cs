@@ -28,6 +28,25 @@ namespace BrowserExtBackup
         public List<int> DisableReasons = new List<int>();
     }
 
+    /// <summary>
+    /// 手动安装 / 解压加载的扩展（chrome://extensions 的“加载已解压的扩展程序”）。
+    /// </summary>
+    public class ManualExtensionInfo
+    {
+        public string Id = "";
+        public string Name = "";
+        public string Version = "";
+        public int Location = 4;
+        public string OriginalPath = "";
+        public bool Internal;          // 源目录位于配置文件 UnpackedExtensions 内（已随整目录备份）
+        public string UnpackedRel = ""; // Internal 时相对于 UnpackedExtensions 的子路径
+        public bool HasBundle;         // 外部源目录已打包到 UnpackedExtensionFiles/&lt;id&gt;/
+        public bool HasKey;            // manifest 含 key，扩展 ID 与路径无关
+        public string BundleDir = "";  // 压缩包内的打包目录（相对 profile）
+        public string TargetPath = ""; // 恢复时：目标机上的实际目录
+        public string TargetId = "";   // 恢复时：目标机上的扩展 ID（无 key 时随路径变化）
+    }
+
     internal enum JKind { Null, Bool, Number, String, Array, Object }
 
     internal class JProp
@@ -1012,6 +1031,367 @@ namespace BrowserExtBackup
             {
                 detail = "匹配 " + matched + " 个扩展，状态均与备份一致";
             }
+            return updated;
+        }
+
+        // ------------------------------------------------------------------
+        // 手动安装 / 解压加载的扩展（location=4/8）
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 计算没有 manifest key 的“加载已解压的扩展程序”的扩展 ID。
+        /// Chrome 使用绝对路径 UTF-16LE 字节的 SHA-256 前 16 字节映射为 a-p。
+        /// </summary>
+        public static string ChromePathExtensionId(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "";
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.Unicode.GetBytes(path));
+                StringBuilder sb = new StringBuilder(32);
+                for (int i = 0; i < 16; i++)
+                {
+                    sb.Append((char)('a' + (hash[i] >> 4)));
+                    sb.Append((char)('a' + (hash[i] & 0x0F)));
+                }
+                return sb.ToString();
+            }
+        }
+
+        public static List<ManualExtensionInfo> ReadManualExtensions(string profileDir)
+        {
+            List<ManualExtensionInfo> list = new List<ManualExtensionInfo>();
+            try
+            {
+                string spfPath = Path.Combine(profileDir, "Secure Preferences");
+                if (!File.Exists(spfPath)) return list;
+                return ReadManualExtensionsFromSpfJson(Utf8NoBom(spfPath), profileDir);
+            }
+            catch { return list; }
+        }
+
+        public static List<ManualExtensionInfo> ReadManualExtensionsFromSpfJson(string spfJson, string profileDir)
+        {
+            List<ManualExtensionInfo> list = new List<ManualExtensionInfo>();
+            if (string.IsNullOrEmpty(spfJson)) return list;
+            JNode spf = MiniJson.Parse(spfJson);
+            JNode ext = spf.GetProp("extensions");
+            JNode settings = ext == null ? null : ext.GetProp("settings");
+            if (settings == null || settings.Kind != JKind.Object) return list;
+            foreach (JProp p in settings.Props)
+            {
+                if (p.Value == null || p.Value.Kind != JKind.Object) continue;
+                JNode locNode = p.Value.GetProp("location");
+                int loc;
+                if (!TryReadInt(locNode, out loc)) continue;
+                if (loc != 4 && loc != 8) continue;
+                JNode pathNode = p.Value.GetProp("path");
+                if (pathNode == null || pathNode.Kind != JKind.String || string.IsNullOrEmpty(pathNode.Str)) continue;
+                string raw = pathNode.Str;
+                string full = raw;
+                try
+                {
+                    string pth = raw.Replace('/', '\\');
+                    if (Path.IsPathRooted(pth)) full = Path.GetFullPath(pth);
+                    else if (!string.IsNullOrEmpty(profileDir)) full = Path.GetFullPath(Path.Combine(profileDir, pth));
+                }
+                catch { full = raw; }
+
+                ManualExtensionInfo info = new ManualExtensionInfo();
+                info.Id = p.Key;
+                info.Location = loc;
+                info.OriginalPath = full;
+                info.Name = "";
+                info.Version = "";
+
+                // 判断是否位于配置文件内的 UnpackedExtensions 目录（该目录已随整目录备份）
+                try
+                {
+                    if (!string.IsNullOrEmpty(profileDir))
+                    {
+                        string unRoot = Path.GetFullPath(Path.Combine(profileDir, "UnpackedExtensions"));
+                        string unPrefix = unRoot.EndsWith("\\") ? unRoot : unRoot + "\\";
+                        if (full.StartsWith(unPrefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            info.Internal = true;
+                            info.UnpackedRel = full.Substring(unPrefix.Length);
+                        }
+                    }
+                    if (!info.Internal)
+                    {
+                        // 旧备份兜底：根据路径中的 \UnpackedExtensions\ 推断
+                        string probe = "\\" + full.Replace('/', '\\');
+                        int idx = probe.IndexOf("\\UnpackedExtensions\\", StringComparison.OrdinalIgnoreCase);
+                        if (idx >= 0)
+                        {
+                            info.Internal = true;
+                            info.UnpackedRel = probe.Substring(idx + "\\UnpackedExtensions\\".Length);
+                        }
+                    }
+                }
+                catch { }
+
+                // 读取源目录 manifest 里的名称、版本、是否带 key
+                try
+                {
+                    if (!string.IsNullOrEmpty(full))
+                    {
+                        string mp = Path.Combine(full, "manifest.json");
+                        if (File.Exists(mp))
+                        {
+                            JNode m = MiniJson.Parse(Utf8NoBom(mp));
+                            JNode nn = m.GetProp("name");
+                            if (nn != null && nn.Kind == JKind.String) info.Name = nn.Str ?? "";
+                            JNode vv = m.GetProp("version");
+                            if (vv != null && vv.Kind == JKind.String) info.Version = vv.Str ?? "";
+                            JNode kk = m.GetProp("key");
+                            info.HasKey = kk != null && kk.Kind == JKind.String && !string.IsNullOrEmpty(kk.Str);
+                        }
+                    }
+                }
+                catch { }
+
+                // 源目录不在时尽量从 SPF 里的 manifest 副本读取名称
+                if (string.IsNullOrEmpty(info.Name))
+                {
+                    JNode mf = p.Value.GetProp("manifest");
+                    if (mf != null && mf.Kind == JKind.Object)
+                    {
+                        JNode nn = mf.GetProp("name");
+                        if (nn != null && nn.Kind == JKind.String) info.Name = nn.Str ?? "";
+                        JNode vv = mf.GetProp("version");
+                        if (vv != null && vv.Kind == JKind.String) info.Version = vv.Str ?? "";
+                    }
+                }
+                list.Add(info);
+            }
+            return list;
+        }
+
+        public static string BuildManualExtensionsJson(List<ManualExtensionInfo> list)
+        {
+            JNode root = JNode.Object();
+            root.SetProp("formatVersion", JNode.Number("1"));
+            root.SetProp("createdAt", JNode.String(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")));
+            JNode exts = JNode.Object();
+            if (list != null)
+            {
+                foreach (ManualExtensionInfo m in list)
+                {
+                    if (m == null || string.IsNullOrEmpty(m.Id)) continue;
+                    JNode e = JNode.Object();
+                    e.SetProp("name", JNode.String(m.Name ?? ""));
+                    e.SetProp("version", JNode.String(m.Version ?? ""));
+                    e.SetProp("location", JNode.Number(m.Location.ToString()));
+                    e.SetProp("originalPath", JNode.String(m.OriginalPath ?? ""));
+                    e.SetProp("internal", JNode.Bool(m.Internal));
+                    e.SetProp("unpackedRel", JNode.String(m.UnpackedRel ?? ""));
+                    e.SetProp("hasBundle", JNode.Bool(m.HasBundle));
+                    e.SetProp("hasKey", JNode.Bool(m.HasKey));
+                    e.SetProp("bundleDir", JNode.String(m.BundleDir ?? ""));
+                    exts.SetProp(m.Id, e);
+                }
+            }
+            root.SetProp("extensions", exts);
+            return MiniJson.Serialize(root, false);
+        }
+
+        public static List<ManualExtensionInfo> ParseManualExtensionsJson(string jsonText)
+        {
+            List<ManualExtensionInfo> list = new List<ManualExtensionInfo>();
+            if (string.IsNullOrEmpty(jsonText)) return list;
+            JNode root = MiniJson.Parse(jsonText);
+            JNode exts = root.GetProp("extensions");
+            if (exts == null || exts.Kind != JKind.Object) return list;
+            foreach (JProp p in exts.Props)
+            {
+                if (p.Value == null || p.Value.Kind != JKind.Object) continue;
+                ManualExtensionInfo m = new ManualExtensionInfo();
+                m.Id = p.Key;
+                m.Name = ReadNodeString(p.Value, "name");
+                m.Version = ReadNodeString(p.Value, "version");
+                int loc;
+                if (TryReadInt(p.Value.GetProp("location"), out loc)) m.Location = loc;
+                m.OriginalPath = ReadNodeString(p.Value, "originalPath");
+                m.Internal = ReadNodeBool(p.Value, "internal");
+                m.UnpackedRel = ReadNodeString(p.Value, "unpackedRel");
+                m.HasBundle = ReadNodeBool(p.Value, "hasBundle");
+                m.HasKey = ReadNodeBool(p.Value, "hasKey");
+                m.BundleDir = ReadNodeString(p.Value, "bundleDir");
+                list.Add(m);
+            }
+            return list;
+        }
+
+        private static string ReadNodeString(JNode obj, string key)
+        {
+            JNode n = obj == null ? null : obj.GetProp(key);
+            return n != null && n.Kind == JKind.String ? (n.Str ?? "") : "";
+        }
+
+        private static bool ReadNodeBool(JNode obj, string key)
+        {
+            JNode n = obj == null ? null : obj.GetProp(key);
+            return n != null && n.Kind == JKind.Bool && n.BoolVal;
+        }
+
+        private static JNode EnsureObject(JNode parent, string key)
+        {
+            JNode n = parent.GetProp(key);
+            if (n == null || n.Kind != JKind.Object)
+            {
+                n = JNode.Object();
+                parent.SetProp(key, n);
+            }
+            return n;
+        }
+
+        /// <summary>
+        /// 把备份中的手动扩展注册信息写入目标配置的 Secure Preferences：
+        /// 补全缺失条目、更新 path 指向目标机目录；如果无 manifest key 导致扩展 ID 随路径改变，同时迁移 settings 键名，
+        /// 以及 Preferences 中的固定扩展引用。调用方随后负责迁移扩展数据目录并重算 MAC。
+        /// </summary>
+        public static int ApplyManualExtensionsToProfile(string targetProfileDir, List<ManualExtensionInfo> manual,
+            string sourceSpfJson, out int remapped, out string detail, List<string> warnings)
+        {
+            remapped = 0;
+            detail = "";
+            if (manual == null || manual.Count == 0) return 0;
+            string spfPath = Path.Combine(targetProfileDir, "Secure Preferences");
+            if (!File.Exists(spfPath))
+            {
+                if (warnings != null) warnings.Add("目标配置中没有 Secure Preferences，无法写入手动扩展注册信息");
+                return 0;
+            }
+            JNode srcSettings = null;
+            if (!string.IsNullOrEmpty(sourceSpfJson))
+            {
+                try
+                {
+                    JNode srcSpf = MiniJson.Parse(sourceSpfJson);
+                    JNode srcExt = srcSpf.GetProp("extensions");
+                    srcSettings = srcExt == null ? null : srcExt.GetProp("settings");
+                }
+                catch { }
+            }
+
+            JNode dstSpf = LoadJsonFile(spfPath, true);
+            JNode dstExt = EnsureObject(dstSpf, "extensions");
+            JNode dstSettings = EnsureObject(dstExt, "settings");
+
+            int updated = 0;
+            Dictionary<string, string> idMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            List<KeyValuePair<string, string>> macPairs = new List<KeyValuePair<string, string>>();
+            foreach (ManualExtensionInfo m in manual)
+            {
+                if (m == null || string.IsNullOrEmpty(m.Id) || string.IsNullOrEmpty(m.TargetPath)) continue;
+                string oldId = m.Id;
+                string newId = string.IsNullOrEmpty(m.TargetId) ? oldId : m.TargetId;
+                JNode node = dstSettings.GetProp(oldId);
+                if ((node == null || node.Kind != JKind.Object) && !string.Equals(newId, oldId, StringComparison.OrdinalIgnoreCase))
+                    node = dstSettings.GetProp(newId);
+                if ((node == null || node.Kind != JKind.Object) && srcSettings != null)
+                {
+                    JNode sn = srcSettings.GetProp(oldId);
+                    if (sn != null && sn.Kind == JKind.Object) node = sn.Clone();
+                }
+                if (node == null || node.Kind != JKind.Object)
+                {
+                    if (warnings != null) warnings.Add("备份中缺少手动扩展「" + (m.Name ?? oldId) + "」的注册信息，无法自动注册");
+                    continue;
+                }
+                bool changed = false;
+                string curPath = ReadNodeString(node, "path");
+                if (!string.Equals(curPath, m.TargetPath, StringComparison.Ordinal))
+                {
+                    node.SetProp("path", JNode.String(m.TargetPath));
+                    changed = true;
+                }
+                int curLoc;
+                if (!TryReadInt(node.GetProp("location"), out curLoc) || curLoc != 4)
+                {
+                    node.SetProp("location", JNode.Number("4"));
+                    changed = true;
+                }
+                bool renamed = !string.Equals(newId, oldId, StringComparison.OrdinalIgnoreCase);
+                if (renamed)
+                {
+                    dstSettings.RemoveProp(oldId);
+                    idMap[oldId] = newId;
+                    remapped++;
+                    changed = true;
+                }
+                dstSettings.SetProp(newId, node);
+                macPairs.Add(new KeyValuePair<string, string>(oldId, newId));
+                if (changed) updated++;
+            }
+
+            // 同步 protection.macs 中 extensions.settings.<id> 的键名：
+            // 扩展 ID 变化后必须把旧条目的 MAC 路径迁移到新 ID（占位值会由后续 ReforgeProfile 重算），
+            // 否则浏览器会因为新 ID 缺少有效校验条目而忽略该手动扩展。
+            if (macPairs.Count > 0)
+            {
+                JNode prot = dstSpf.GetProp("protection");
+                JNode macs = prot == null ? null : prot.GetProp("macs");
+                JNode mExt = macs == null ? null : macs.GetProp("extensions");
+                if (mExt != null && mExt.Kind == JKind.Object)
+                {
+                    JNode mSettings = mExt.GetProp("settings");
+                    if (mSettings == null || mSettings.Kind != JKind.Object)
+                    {
+                        mSettings = JNode.Object();
+                        mExt.SetProp("settings", mSettings);
+                    }
+                    foreach (KeyValuePair<string, string> pair in macPairs)
+                    {
+                        string oldId = pair.Key;
+                        string newId = pair.Value;
+                        JNode macNode = mSettings.GetProp(oldId);
+                        if (macNode == null && !string.Equals(newId, oldId, StringComparison.OrdinalIgnoreCase))
+                            macNode = mSettings.GetProp(newId);
+                        if (macNode != null && !string.Equals(newId, oldId, StringComparison.OrdinalIgnoreCase))
+                            mSettings.RemoveProp(oldId);
+                        if (macNode == null) macNode = JNode.String(new string('0', 64));
+                        mSettings.SetProp(newId, macNode);
+                    }
+                }
+            }
+
+            if (updated > 0)
+                WriteUtf8NoBom(spfPath, MiniJson.Serialize(dstSpf, false));
+
+            // 同步 Preferences 中的固定扩展（pinned_extensions）列表里的扩展 ID
+            if (idMap.Count > 0)
+            {
+                string prefsPath = Path.Combine(targetProfileDir, "Preferences");
+                if (File.Exists(prefsPath))
+                {
+                    try
+                    {
+                        JNode prefs = LoadJsonFile(prefsPath, true);
+                        bool prefChanged = false;
+                        JNode pext = prefs.GetProp("extensions");
+                        JNode pinned = pext == null ? null : pext.GetProp("pinned_extensions");
+                        if (pinned != null && pinned.Kind == JKind.Array)
+                        {
+                            foreach (JNode it in pinned.Items)
+                            {
+                                if (it == null || it.Kind != JKind.String) continue;
+                                string mapped;
+                                if (idMap.TryGetValue(it.Str ?? "", out mapped) && !string.Equals(mapped, it.Str, StringComparison.Ordinal))
+                                {
+                                    it.Str = mapped;
+                                    prefChanged = true;
+                                }
+                            }
+                        }
+                        if (prefChanged) WriteUtf8NoBom(prefsPath, MiniJson.Serialize(prefs, false));
+                    }
+                    catch { }
+                }
+            }
+
+            detail = "已写入手动扩展注册信息 " + updated + " 个" + (remapped > 0 ? "，其中 " + remapped + " 个因目录变化迁移了扩展 ID" : "");
             return updated;
         }
 

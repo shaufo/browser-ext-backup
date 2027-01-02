@@ -12,12 +12,13 @@
 - 🧩 支持多配置文件；完整迁移 / 仅恢复扩展数据两种模式；恢复前自动保险备份（pre-restore）
 - 🔐 **扩展权限自动保留**（v1.4.0）：完整迁移后自动按新电脑的 Windows 用户重算 Chrome `Secure Preferences` 校验，解决换机恢复后 AdGuard「允许运行用户脚本」、站点访问、文件访问、无痕模式等权限被重置的问题；另提供「仅修复扩展权限」按钮，不用重新恢复整份数据即可补回权限
 - ⏯️ **扩展开关状态备份**（v1.5.0）：备份时记录每个扩展当前的启用/禁用状态（写入 `extension-states.json`，并在 `扩展清单.html` 的状态列显示），恢复时按备份还原；完整迁移和仅恢复扩展数据两种模式都支持
+- 🧰 **手动安装插件也备份**（v1.6.0）：除了 Chrome 商店扩展，也会备份通过「加载已解压的扩展程序」手动安装的扩展源码目录（包括项目文件夹等浏览器配置目录外的路径；自动跳过 `.git`、`node_modules` 等无关大目录），恢复时自动放回目标配置并重写注册信息、迁移本地设置与 IndexedDB，保留权限与启用/禁用状态
 - ☁️ **Google Drive 云备份**（v1.3.1）：程序内置 OAuth 桌面客户端，点「登录 Google 账号」即可在浏览器里一键登录授权（不用去 Google Cloud 建项目、不用填 Client ID/密钥；等待授权时可点「取消登录」或直接关闭程序）；云备份页点「一键备份到 Google Drive」会自动按本地页当前选择的浏览器/配置生成备份并直接上传（不用手动选 zip），新电脑登录同一账号即可下载恢复，可设置云端保留最近 N 份
 - 🖥️ 卡片式图形界面 + 命令行模式（`--list` / `--info` / `--backup` / `--restore` / `--fix-permissions` / `--drive-*`）
 
 ## 下载
 
-前往 [Releases](https://github.com/shaufo/browser-ext-backup/releases/latest) 下载 `browser-ext-backup-v1.5.0.zip`（内含 `浏览器扩展备份.exe` + 使用说明），解压后双击 `浏览器扩展备份.exe` 即可。
+前往 [Releases](https://github.com/shaufo/browser-ext-backup/releases/latest) 下载 `browser-ext-backup-v1.6.0.zip`（内含 `浏览器扩展备份.exe` + 使用说明），解压后双击 `浏览器扩展备份.exe` 即可。
 
 也可以克隆源码后运行 `build.ps1` 自行编译（需要 Windows 自带的 .NET Framework 4.x `csc.exe`，无需安装 SDK）。
 
@@ -38,12 +39,13 @@
 
 | 恢复模式 | 适用场景 | 做了什么 |
 | --- | --- | --- |
-| **完整迁移**（默认） | 换电脑 / 新配置，扩展直接全部出现 | 恢复扩展程序 + 全部扩展数据 + 扩展注册信息与浏览器偏好（Preferences、Secure Preferences），并按目标电脑重算扩展权限校验 |
-| **仅恢复扩展数据** | 目标机日常在用，不想动浏览器配置 | 只恢复扩展程序文件与扩展数据，不动其它浏览器偏好；仍会同步备份中的扩展启用/禁用状态（目标机需已有同 ID 扩展） |
+| **完整迁移**（默认） | 换电脑 / 新配置，扩展直接全部出现 | 恢复扩展程序 + 全部扩展数据 + 扩展注册信息与浏览器偏好（Preferences、Secure Preferences），按目标电脑重算扩展权限校验；手动加载的扩展自动放入目标配置 `UnpackedExtensions` 并重写路径/迁移 ID |
+| **仅恢复扩展数据** | 目标机日常在用，不想动浏览器配置 | 只恢复扩展程序文件与扩展数据，不动其它浏览器偏好；仍会同步备份中的扩展启用/禁用状态（目标机需已有同 ID 的商店扩展）；手动加载的扩展会恢复文件并补写注册信息 |
 
 ### 备份内容
 
 - 扩展程序本体 `Extensions\<id>\<version>`
+- 手动安装的扩展：`manual-extensions.json`（名称、版本、原路径、是否带 key 等注册清单）+ `UnpackedExtensionFiles\<id>\`（浏览器配置目录外的手动扩展源码目录，自动跳过 `.git`、`node_modules`、`.svn` 等）；位于配置内 `UnpackedExtensions\` 的文件随整目录备份
 - 扩展设置数据：`Local Extension Settings`（`chrome.storage.local`）、`Sync Extension Settings`、`Extension Rules`、`Extension Scripts`、`Extension State`、`Managed Extension Settings`、`UnpackedExtensions`、`IndexedDB\chrome-extension_*`
 - 扩展注册信息：`_registration\Preferences`、`_registration\Secure Preferences`（仅「完整迁移」时写回）
 - 扩展开关状态：`extension-states.json`（每个扩展备份时是启用还是禁用，以及禁用原因；即使不包含注册信息也会保存）
@@ -67,8 +69,9 @@
 
 > 云备份需要网络能访问 Google。正式发布的 exe 内置了桌面 OAuth 客户端；如果从源码自行编译且没有 `oauth-client.local.json`，程序不含内置凭据，需要用命令行 `--drive-config` 配置自己的 OAuth 客户端后才能登录。
 
-## 实测验证（v1.5.0 / v1.4.0 / v1.3.1 / v1.3.0 / v1.2.0 / v1.1.0 / v1.0.0）
+## 实测验证（v1.6.0 / v1.5.0 / v1.4.0 / v1.3.1 / v1.3.0 / v1.2.0 / v1.1.0 / v1.0.0）
 
+- v1.6.0 手动安装扩展：本机 Chrome `Default` 的 4 个解压加载扩展（Sun-Panel 伴侣、收藏夹、MailFlow 未读提醒、Tampermonkey 更新助手；其中 2 个源目录在浏览器配置外）全部进入备份；恢复后 4 个手动扩展在 Chrome 159 临时配置里全部加载为 ENABLED，3 个无 manifest key 的扩展自动按新路径重算 ID、迁移 `Local Extension Settings` / `IndexedDB` 与 `protection.macs` 条目，65 项 MAC 与 `super_mac` 校验 0 项不匹配；仅恢复扩展数据和目标完全缺少手动扩展注册信息两种场景也验证通过
 - v1.5.0 扩展开关状态：备份 zip 正确生成 `extension-states.json`（逐一记录启用/禁用与 `disable_reasons`），即使 `--no-registration` 也会保存；模拟目标配置状态被改反后，完整迁移和仅恢复扩展数据两种模式都能把状态恢复为备份值，且重算后 65 项 MAC 与 `super_mac` 校验全部通过
 - v1.4.0 权限修复（Chrome 159 实测）：在临时配置副本上重算 `Secure Preferences` 后启动 Chrome，通过扩展 API 确认 AdGuard 的 `userScriptsAccess.isEnabled=true`、`runtimeHostPermissions.hostAccess=ON_ALL_SITES`、`<all_urls>` 已授权；全部 65 项 MAC 与 `super_mac` 校验 0 项不匹配；模拟权限被重置后执行「仅修复扩展权限」，AdGuard 的 `user_scripts_enabled` / `allowlist` / 站点访问均恢复为备份值
 - 备份：本机 Chrome `Default` 22 个扩展，约 11 秒，zip 116.9 MB（含扩展本体约 260 MB + 扩展数据）
@@ -79,7 +82,7 @@
 - v1.3.0 云备份（真实 Google 账号 + GUI 端到端验证）：点击「一键备份到 Google Drive」，自动完成本机 Chrome `Default` 备份（22 个扩展 / 3075 个文件 / 116.7 MB）并上传到 Google Drive「浏览器扩展备份」文件夹，无需选择文件；临时 zip 上传成功后自动清理，云端列表自动刷新。同时修复了大文件上传超过 60 秒被 .NET 请求超时中止的问题（上传超时改为 15 分钟）
 - v1.2.0 云备份（真实 Google 账号端到端验证）：内置 OAuth 客户端一键登录（浏览器授权 + 本机回环 + PKCE）、DPAPI 加密保存授权令牌、上传到 Google Drive「浏览器扩展备份」文件夹、云端列表、下载恢复（SHA-256 与源文件一致）、保留最近 N 份自动清理、access token 过期后 refresh token 自动续期，均已验证通过；界面无 Client ID/密钥输入框，仅保留「登录 Google 账号」一键按钮
 
-> 提示：Chrome 的 `Secure Preferences` 带有机器相关的 MAC 校验；v1.4.0 起完整迁移会自动按目标电脑重新签名以保留扩展权限。Edge 若提示无法自动修复权限，可在扩展管理页手动开启，备份 zip 内的 `扩展清单.html` 列出了全部扩展的商店链接。
+> 提示：Chrome 的 `Secure Preferences` 带有机器相关的 MAC 校验；v1.4.0 起完整迁移会自动按目标电脑重新签名以保留扩展权限。Edge 若提示无法自动修复权限，可在扩展管理页手动开启，备份 zip 内的 `扩展清单.html` 列出了全部扩展的商店链接。手动加载的扩展如果没有 manifest `key`，扩展 ID 会随目录路径变化，程序恢复时会自动计算新 ID 并迁移设置数据、IndexedDB 和校验条目，无需手动重新加载。
 
 更详细的说明见 [使用说明.md](使用说明.md)。
 
@@ -95,7 +98,7 @@ cd browser-ext-backup
 | 文件 | 说明 |
 | --- | --- |
 | `src\Core.cs` | 浏览器检测、扩展扫描、备份打包、恢复与保险备份核心逻辑 |
-| `src\PrefMac.cs` | 扩展权限修复：识别浏览器签名种子、读取/写回权限字段、按当前 Windows 用户 SID 重算 `Secure Preferences` 的 MAC / `super_mac` |
+| `src\PrefMac.cs` | 扩展权限修复：识别浏览器签名种子、读取/写回权限字段、按当前 Windows 用户 SID 重算 `Secure Preferences` 的 MAC / `super_mac`；手动扩展路径/ID 计算与注册迁移 |
 | `src\Cloud.cs` | Google Drive 云备份：内置 OAuth（本机回环 + PKCE）、文件夹定位/创建、断点续传上传、列表、下载、删除、保留份数清理 |
 | `src\OAuthSecrets.cs` | 源码占位类；正式构建时 `build.ps1` 会读取本地忽略的 `oauth-client.local.json` 生成临时同名类替换它，避免 OAuth 客户端凭据进入公开仓库 |
 | `src\Program.cs` | WinForms 图形界面（本地 / 云备份两个标签页）+ 命令行入口 |

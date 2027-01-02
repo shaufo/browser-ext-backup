@@ -389,6 +389,8 @@ namespace BrowserExtBackup
             Console.WriteLine("PERMISSION_DETAIL {0}", res.PermissionDetail ?? "");
             Console.WriteLine("EXTENSION_STATES_RESTORED {0}", res.ExtensionStatesRestored);
             Console.WriteLine("STATE_DETAIL {0}", res.StateDetail ?? "");
+            Console.WriteLine("MANUAL_EXTENSIONS_RESTORED {0}", res.ManualExtensionsRestored);
+            Console.WriteLine("MANUAL_EXTENSION_DETAIL {0}", res.ManualExtensionDetail ?? "");
             Console.WriteLine("SAFETY_ZIP {0}", res.SafetyZip ?? "");
             foreach (string w in res.Warnings) Console.WriteLine("WARN {0}", w);
             return 0;
@@ -1529,6 +1531,8 @@ namespace BrowserExtBackup
                 sb.AppendLine("扩展权限：" + (res.PermissionsReforged ? "已自动修复（" + res.PermissionDetail + "）" : "未能自动修复（" + res.PermissionDetail + "）"));
             if (res.ExtensionStatesRestored > 0)
                 sb.AppendLine("扩展开关状态：" + res.StateDetail);
+            if (!string.IsNullOrEmpty(res.ManualExtensionDetail))
+                sb.AppendLine("手动安装扩展：" + res.ManualExtensionDetail);
             sb.AppendLine("保险备份：" + safetyText);
             if (res.Warnings.Count > 0) sb.AppendLine("警告：" + res.Warnings.Count + " 条（见日志）");
             sb.AppendLine();
@@ -1539,6 +1543,7 @@ namespace BrowserExtBackup
 
             Log("恢复完成：" + res.TargetProfileDir);
             Log("  扩展程序 " + res.ExtensionsCopied + " 个，存储 " + res.StorageIds + " 个，数据目录 " + res.DataGroups + " 组，注册信息：" + (res.RegistrationRestored ? "已恢复" : "未恢复"));
+            if (!string.IsNullOrEmpty(res.ManualExtensionDetail)) Log("  手动安装扩展：" + res.ManualExtensionDetail);
             Log("  保险备份：" + safetyText);
             foreach (string w in res.Warnings.Take(30)) Log("  警告：" + w);
 
